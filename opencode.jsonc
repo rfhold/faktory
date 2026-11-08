@@ -3,11 +3,15 @@
   "mcp": {
     "faktory": {
       "type": "remote",
+      "protocol": "2026-07-28",
+      "pool": true,
       "url": "https://faktory.holdenitdown.net/mcp",
       "enabled": true
     },
     "faktory-local": {
       "type": "remote",
+      "protocol": "2026-07-28",
+      "pool": true,
       "url": "http://localhost:8080/mcp",
       "oauth": false,
       "enabled": false,
@@ -15,6 +19,8 @@
     },
     "faktory-preview": {
       "type": "remote",
+      "protocol": "2026-07-28",
+      "pool": true,
       "url": "https://preview-faktory.holdenitdown.net/mcp",
       "enabled": false
     }
