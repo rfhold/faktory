@@ -20,6 +20,8 @@ The visual-renderer workload selects AMD64 nodes; native ARM64 visual-renderer b
 
 At startup, the server runs every ordered object-store migration to completion before repository validation or render reconciliation. [`object-store-migrations.md`](object-store-migrations.md) defines irreversible migration `0002-model-dependency-cutover`. It deletes all current product data and preserves completion ledgers. A migration failure keeps readiness false and queues no render work.
 
+Startup reconciliation validates model graphs and skips invalid models. `GET /ready` checks production authentication dependencies, the repository degradation flag, and bucket availability. It never lists models or reads model objects. A successful probe does not certify individual models.
+
 After migrations complete, the server accepts only v2 projects. It enumerates authoritative model metadata. Every model in `PENDING` or `RENDERING` returns to `PENDING` and enters the queue once. This rule includes an explicit same-project rerender whose desired and current-successful revisions match. A `FAILED` desired revision does not retry automatically. Operators can use render retry, or an MCP project edit can create new work. Durable compatible model-release rollout records also resume idempotently and can create new desired project revisions.
 
 Missing desired project bundles, missing or corrupt exact releases, invalid dependency closure, and invalid metadata make the affected model unhealthy. Diagnostics remain safe. A current revision is unhealthy if it lacks its manifest, any required artifact, output summaries, or matching facts. Reconciliation must not delete objects, resolve dependencies, change locks, or advance the current-successful revision.

@@ -2601,7 +2601,7 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(project.caller_files()[0].content, "beta gamma");
-                repository.ready().await.unwrap();
+                repository.validate_catalog().await.unwrap();
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2661,7 +2661,7 @@ mod tests {
                     tokio::fs::read(&marker).await.expect("renderer marker"),
                     b"rendered"
                 );
-                repository.ready().await.expect("repository healthy");
+                repository.validate_catalog().await.expect("valid catalog");
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

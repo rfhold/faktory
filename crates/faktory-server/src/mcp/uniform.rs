@@ -2612,7 +2612,7 @@ mod tests {
             .await
             .unwrap();
         let original = store.get(&key).await.unwrap();
-        repository.ready().await.unwrap();
+        repository.validate_catalog().await.unwrap();
         assert_eq!(
             repository.get_project("legacy", revision).await.unwrap(),
             historical
@@ -2710,7 +2710,7 @@ mod tests {
                 .contains("MCP resources/read URI faktory://models/dep/releases/1.0.0")
         );
         assert!(!new.agents_md().unwrap().contains("model.read("));
-        repository.ready().await.unwrap();
+        repository.validate_catalog().await.unwrap();
         let read = rpc(
             &server,
             "resources/read",

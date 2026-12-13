@@ -453,6 +453,11 @@ impl Repository {
             return Err(RepositoryError::Unavailable);
         }
         self.store.ready().await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn validate_catalog(&self) -> Result<(), RepositoryError> {
         for key in self.model_keys().await? {
             let model = self.load_model_key(&key).await?;
             self.validate_graph(&model.record).await?;
@@ -1868,6 +1873,8 @@ mod tests {
     #[derive(Debug, Default)]
     struct FailingStore {
         inner: InMemoryObjectStore,
+        reject_reads: AtomicBool,
+        fail_ready: AtomicBool,
         fail_model_put: AtomicBool,
         fail_projection_put: AtomicBool,
         fail_shaded_put: AtomicBool,
@@ -1892,10 +1899,12 @@ mod tests {
     #[async_trait]
     impl ObjectStore for FailingStore {
         async fn get(&self, key: &str) -> Result<StoredObject, StorageError> {
+            assert!(!self.reject_reads.load(Ordering::SeqCst));
             self.inner.get(key).await
         }
 
         async fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+            assert!(!self.reject_reads.load(Ordering::SeqCst));
             self.inner.list(prefix).await
         }
 
@@ -1945,6 +1954,9 @@ mod tests {
         }
 
         async fn ready(&self) -> Result<(), StorageError> {
+            if self.fail_ready.load(Ordering::SeqCst) {
+                return Err(StorageError::Unavailable);
+            }
             self.inner.ready().await
         }
     }
@@ -2807,7 +2819,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn readiness_requires_declared_drawing_and_instructions_files() {
+    async fn readiness_checks_storage_without_listing_or_reading_objects() {
+        let store = Arc::new(FailingStore::default());
+        let repository = Repository::new(store.clone(), 8);
+        store.reject_reads.store(true, Ordering::SeqCst);
+        repository.ready().await.unwrap();
+        store.fail_ready.store(true, Ordering::SeqCst);
+        assert_eq!(repository.ready().await, Err(RepositoryError::Unavailable));
+    }
+
+    #[tokio::test]
+    async fn validation_requires_declared_drawing_and_instructions_files() {
         for (id, filename) in [
             ("fastener", "drawing.svg"),
             ("fastener", "drawing.png"),
@@ -2818,11 +2840,17 @@ mod tests {
         ] {
             let repository = repository();
             let revision = render_publishable_drawing(&repository).await;
-            repository.ready().await.expect("complete drawing");
+            repository
+                .validate_catalog()
+                .await
+                .expect("complete drawing");
             let key = format!("models/part/revisions/{revision}/outputs/{id}/{filename}");
             let stored = repository.store.get(&key).await.unwrap();
             repository.store.delete(&key, &stored.etag).await.unwrap();
-            assert_eq!(repository.ready().await, Err(RepositoryError::NotFound));
+            assert_eq!(
+                repository.validate_catalog().await,
+                Err(RepositoryError::NotFound)
+            );
         }
     }
 
@@ -3166,7 +3194,10 @@ mod tests {
             stored.primary_output().expect("primary").output_id,
             "output-63"
         );
-        repository.ready().await.expect("complete maximum graph");
+        repository
+            .validate_graph(&stored)
+            .await
+            .expect("complete maximum graph");
     }
 
     #[tokio::test]
@@ -4174,11 +4205,18 @@ mod tests {
                 .expect("reconcile valid models"),
             vec![(pending.id, pending.desired_source_revision)]
         );
-        assert_eq!(repository.ready().await, Err(RepositoryError::Corrupt));
+        assert_eq!(
+            repository.validate_catalog().await,
+            Err(RepositoryError::Corrupt)
+        );
+        repository
+            .ready()
+            .await
+            .expect("invalid models do not block service");
     }
 
     #[tokio::test]
-    async fn readiness_rejects_a_successful_record_without_output_manifest() {
+    async fn validation_rejects_a_successful_record_without_output_manifest() {
         let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 8);
         let model = repository
             .create_model("part", "Part", b"source")
@@ -4194,11 +4232,14 @@ mod tests {
             .await
             .expect("store fixture");
 
-        assert_eq!(repository.ready().await, Err(RepositoryError::Corrupt));
+        assert_eq!(
+            repository.validate_catalog().await,
+            Err(RepositoryError::Corrupt)
+        );
     }
 
     #[tokio::test]
-    async fn readiness_rejects_incomplete_multipart_artifacts() {
+    async fn validation_rejects_incomplete_multipart_artifacts() {
         let repository = repository();
         let model = repository
             .create_model("part", "Part", b"source")
@@ -4208,7 +4249,10 @@ mod tests {
             .complete_render(&model.id, &model.desired_source_revision, rendered(b"glb"))
             .await
             .expect("complete render");
-        repository.ready().await.expect("complete multipart graph");
+        repository
+            .validate_catalog()
+            .await
+            .expect("complete multipart graph");
 
         let key = output_projection_key(
             &model.id,
@@ -4223,11 +4267,14 @@ mod tests {
             .await
             .expect("remove projection");
 
-        assert_eq!(repository.ready().await, Err(RepositoryError::NotFound));
+        assert_eq!(
+            repository.validate_catalog().await,
+            Err(RepositoryError::NotFound)
+        );
     }
 
     #[tokio::test]
-    async fn readiness_rejects_successful_metadata_without_facts() {
+    async fn validation_rejects_successful_metadata_without_facts() {
         let repository = repository();
         let model = repository
             .create_model("part", "Part", b"source")
@@ -4245,6 +4292,9 @@ mod tests {
             .await
             .expect("store invalid fixture");
 
-        assert_eq!(repository.ready().await, Err(RepositoryError::Corrupt));
+        assert_eq!(
+            repository.validate_catalog().await,
+            Err(RepositoryError::Corrupt)
+        );
     }
 }

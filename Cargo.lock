@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "faktory-proto"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "prost",
  "prost-types",
@@ -1512,7 +1512,7 @@ dependencies = [
 
 [[package]]
 name = "faktory-server"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "async-trait",
  "aws-config",
