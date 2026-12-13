@@ -10,6 +10,8 @@ pub mod mcp;
 pub mod migrations;
 pub mod model;
 pub mod observability;
+mod pdf;
+mod print;
 pub mod production;
 pub mod profiling;
 pub mod render;

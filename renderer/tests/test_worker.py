@@ -14,13 +14,16 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
-from faktory_design.v1 import Design, Output
+from faktory_design.v1 import Arrow, Design, Drawing, Label, Lens, Linear, Output, Overall, Sheet
+from renderer.drawing import _detail, _label, render_drawing
+from renderer.sheet import _LETTERS, render_sheet
 from renderer.worker import (
     MAX_BUNDLE_BYTES,
     MAX_GLB_BYTES,
     MAX_STL_BYTES,
     PROJECTIONS,
     _bundle_within_limit,
+    _project,
     _regular_file_within_limit,
     _stl_file_size_limit,
     _validate_facts,
@@ -32,6 +35,32 @@ from renderer.worker import (
 )
 
 SVG_PATH_POINT = re.compile(r"[ML]([^, ]+),([^ ]+)")
+
+SHEET_MODEL = '''import cadquery as cq
+from faktory_design.v1 import Design, Output, Drawing, Overall, Sheet
+leg = cq.Workplane().box(25.4,304.8,406.4).cut(cq.Workplane().box(30,114.3,203.2))
+bench = (cq.Workplane().box(1219.2,304.8,25.4).translate((0,0,215.9))
+         .union(leg.translate((457.2,0,0))).union(leg.translate((-457.2,0,0))))
+result = Design([
+    Output("assembly", "assembly", bench, True,
+           drawing=Drawing("front", [Overall("x"), Overall("z")], "in")),
+    Output("left-leg", "part", leg,
+           drawing=Drawing("right", [Overall("y"), Overall("z")], "in"))
+], instructions=Sheet(
+    title="Shelf bench",
+    description="Make a low bench from solid stock. The shelf passes through both legs. "
+                "Dry-fit every joint before fastening the top.",
+    drawings=[("left-leg", "Leg detail"), ("assembly", "Front elevation")],
+    table=[("Part", "Qty", "Size"), ("Leg", "2", '12" × 16"'),
+           ("Top", "1", '48" × 12"'), ("Shelf", "1", '37" × 4½"')],
+    steps=[
+        ("Cut", "Mark the two legs together. Check the openings align before cutting each one."),
+        ("Route", 'Round exposed edges to R¼″. Sand both faces & clear dust from the openings.'),
+        ("Fit shelf", "Slide the shelf into both openings. Set each end flush with the outside face."),
+        ("Fasten top", 'Inset legs 6" from each end. Check for square and secure the top from below.')
+    ]
+))
+'''
 
 
 def make_glb(json_payload: bytes, bin_payload: bytes | None = None) -> bytes:
@@ -131,7 +160,7 @@ class RendererTests(unittest.TestCase):
 
     @staticmethod
     def write_mock_output(
-        output: Output, output_root: Path
+        output: Output, output_root: Path, figures: dict[str, str]
     ) -> tuple[None, dict[str, object]]:
         facts: dict[str, object] = {
             "volume_cubic_millimeters": 1.0,
@@ -188,6 +217,7 @@ class RendererTests(unittest.TestCase):
                         "output_id": "primary",
                         "role": expected_role,
                         "primary": True,
+                        "printable": False,
                         "facts": None,
                     },
                 )
@@ -205,6 +235,7 @@ class RendererTests(unittest.TestCase):
             lambda: Output("a" * 65, "part", geometry, primary=True),
             lambda: Output("part", "fixture", geometry, primary=True),
             lambda: Output("part", "part", geometry, primary=1),
+            lambda: Output("part", "part", geometry, printable=1),
             lambda: Output("part", "part", geometry, unknown=True),
         )
         for make_output in invalid_outputs:
@@ -229,6 +260,299 @@ class RendererTests(unittest.TestCase):
             Design((object(),))
         with self.assertRaises(TypeError):
             Design(outputs=(output,), unknown=True)
+
+    def test_drawing_constraints_and_units(self) -> None:
+        self.assertEqual(_label(114.3, "in"), '4 1/2"')
+        self.assertEqual(_label(6.35, "in"), '1/4"')
+        self.assertEqual(_label(304.8, "in"), '12"')
+        self.assertEqual(_label(10, "in"), '0.3937"')
+        self.assertEqual(_label(114.3, "mm"), "114.3 mm")
+        for end in ((0, 0, 0), (1, 2, 0), (0, 0, float("nan"))):
+            with self.assertRaises(ValueError):
+                Linear((0, 0, 0), end)
+        with self.assertRaises(ValueError):
+            Drawing("right", [Overall("x")])
+        with self.assertRaises(ValueError):
+            Drawing("isometric", [Overall("y")])
+        with self.assertRaises(ValueError):
+            Drawing("top", [Overall("y")] * 7)
+
+    def test_offset_opening_matches_reversed_view_dimensions(self) -> None:
+        import cadquery as cq
+
+        for view, depth, horizontal, vertical in (
+            ("back", 1, 0, 2), ("left", 0, 1, 2), ("bottom", 2, 0, 1)
+        ):
+            with self.subTest(view=view):
+                size = [1, 1, 1]
+                size[depth] = 8
+                cutter = cq.Workplane().box(*size).translate((1, 1, 1))
+                part = cq.Workplane().box(5, 5, 5).cut(cutter).translate((10000,) * 3).val()
+                _, direction, right = next(p for p in PROJECTIONS if p[0] == view)
+                paths, _ = _project(part, direction, right)
+
+                def span(axis):
+                    start = [10001] * 3
+                    end = start.copy()
+                    start[axis] -= 0.5
+                    end[axis] += 0.5
+                    return Linear(tuple(start), tuple(end))
+
+                drawing = Drawing(view, [span(horizontal), span(vertical)])
+                svg = ET.fromstring(render_drawing(drawing, part, paths))
+                outline = svg.find(".//*[@stroke-width='2.6']").get("d")
+                corners = set(re.findall(r"[ML]([\d.]+),([\d.]+)", outline))
+                lines = [n.get("d") for n in svg.iter() if n.get("stroke-width") == "2"]
+                self.assertEqual(len(lines), 2)
+                # 712 px square at (278,128); +1 mm projects left on back/left,
+                # down on bottom. Compare projected hole and dimension endpoints.
+                x = 142.4 if view != "bottom" else 427.2
+                y = 142.4 if view == "bottom" else 427.2
+                for line, offset in zip(lines, (x, y)):
+                    a, b = re.fullmatch(r"M(\S+) \S+H(\S+)", line).groups()
+                    self.assertAlmostEqual(float(a), offset)
+                    self.assertAlmostEqual(float(b), offset + 142.4)
+                for dx in (0, 142.4):
+                    for dy in (0, 142.4):
+                        self.assertIn((str(round(278+x+dx, 3)), str(round(840-y-dy, 3))), corners)
+
+    def test_iso_annotations_print_set_and_sheet(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "model.py"
+            source.write_text(
+                "import cadquery as cq\n"
+                "from faktory_design.v1 import Arrow, Design, Drawing, Label, Output, Sheet\n"
+                "base = cq.Workplane().box(20, 10, 4)\n"
+                "upper = base.translate((0, 0, 20))\n"
+                "notes = [Label('Upper shell', anchor=(10,-5,22)),"
+                "Label('Base', anchor=(10,-5,2)), Arrow(start=(0,0,18),end=(0,0,2))]\n"
+                "result = Design([Output('view','assembly',base.union(upper),True,"
+                "drawing=Drawing('iso', [], annotations=notes)),"
+                "Output('shell','part',base,printable=True)],"
+                "instructions=Sheet('Fit', drawings=[('view','Assembly')]))\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(self.render_model(source, *self.render_paths(root)))
+            bundle = self.bundle_root(root)
+            view, shell = json.loads((bundle / "outputs.json").read_text())["outputs"]
+            self.assertIs(view["printable"], False)
+            self.assertIs(shell["printable"], True)
+            self.assertEqual(list(shell), ["output_id", "role", "primary", "printable", "facts"])
+            for file in ("drawing.svg", "instructions.svg"):
+                svg = ET.parse(bundle / "outputs/view" / file)
+                outline = svg.find(".//*[@stroke-width='2.6'][@d]").get("d")
+                corners = set(re.findall(r"[ML]([\d.]+),([\d.]+)", outline))
+                anchors = [(n.get("cx"), n.get("cy")) for n in svg.findall(".//{*}circle")]
+                self.assertEqual(len(anchors), 2)
+                self.assertTrue(set(anchors) <= corners)
+                self.assertLess(float(anchors[0][1]), float(anchors[1][1]))
+                self.assertTrue(any("rotate(90.0)" in n.get("transform", "") for n in svg.iter()))
+
+    def test_lens_clips_crossing_edges_without_joining_subpaths(self) -> None:
+        edges = [("M", 0, 10), ("L", 100, 10), ("M", 51, 11), ("L", 53, 11)]
+        detail = _detail(edges, 50, 10, 4)
+        self.assertEqual(detail, "M-98.00,0.00L98.00,0.00M4.00,4.00L12.00,4.00")
+        with self.assertRaisesRegex(ValueError, "no visible edges"):
+            _detail(edges, 50, 100, 4)
+
+    def test_annotation_limits_and_reversed_view(self) -> None:
+        import cadquery as cq
+
+        origin = (0, 0, 0)
+        label = Label("Part", (5, 0, 0))
+        for invalid in (
+            lambda: Drawing("iso", []),
+            lambda: Drawing("iso", [Overall("x")], annotations=[label]),
+            lambda: Drawing("top", [], annotations=[label] * 13),
+            lambda: Drawing("front", [], annotations=[object()]),
+            lambda: Label("", origin),
+            lambda: Label("Part", (0, 0, float("inf"))),
+            lambda: Arrow(origin, origin),
+            lambda: Lens("Hole", origin, zoom=True),
+            lambda: Lens("Hole", origin, zoom=17),
+            lambda: Drawing("iso", [], annotations=[Lens("Hole", origin)] * 3),
+        ):
+            with self.assertRaises((ValueError, TypeError)):
+                invalid()
+        part = cq.Workplane().box(10, 10, 10).val()
+        paths, _ = _project(part, (0, 1, 0), (-1, 0, 0))
+        drawing = Drawing("back", [Overall("x")], annotations=[label])
+        svg = ET.fromstring(render_drawing(drawing, part, paths))
+        x = float(svg.find(".//{*}circle").get("cx"))
+        self.assertLess(x, 600)
+        detail = Drawing("back", [], annotations=[Lens("Edge", (5, 0, 0)), label])
+        svg = ET.fromstring(render_drawing(detail, part, paths))
+        self.assertLess(float(svg.find(".//{*}circle").get("cx")), 600)
+        self.assertIsNotNone(svg.find(".//*[@r='110']"))
+        with self.assertRaises(ValueError):
+            render_drawing(Drawing("back", [], annotations=[Arrow(origin, (0, 5, 0))]), part, paths)
+
+    def test_dimensioned_leg_and_plain_output(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "model.py"
+            source.write_text(
+                "import cadquery as cq\n"
+                "from faktory_design.v1 import Design, Output, Drawing, Linear, Overall\n"
+                "leg = cq.Workplane().box(25.4,304.8,406.4).cut("
+                "cq.Workplane().box(30,114.3,203.2))\n"
+                "drawing = Drawing('right', [Overall('y'), Overall('z'),"
+                "Linear((0,-57.15,0),(0,57.15,0)),"
+                "Linear((0,0,-101.6),(0,0,101.6))], units='in')\n"
+                "result = Design([Output('leg','part',leg,True,drawing=drawing),"
+                "Output('plain','part',leg)])\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(self.render_model(source, *self.render_paths(root)))
+            bundle = self.bundle_root(root)
+            leg, plain = json.loads((bundle / "outputs.json").read_text())["outputs"]
+            self.assertEqual(list(leg)[-2:], ["facts", "drawing"])
+            self.assertIs(leg["drawing"], True)
+            self.assertNotIn("drawing", plain)
+            self.assertFalse((bundle / "outputs/plain/drawing.svg").exists())
+            svg = ET.parse(bundle / "outputs/leg/drawing.svg").getroot()
+            self.assertEqual(svg.get("viewBox"), "0 0 1200 900")
+            self.assertEqual((svg.get("width"), svg.get("height")), ("1200", "900"))
+            for node in svg.iter():
+                self.assertIn(node.tag.split("}")[-1], {"svg", "rect", "path", "g"})
+                self.assertIsNone(node.text)
+            # Four distinct exterior lanes with lengths proportional to the model.
+            lines = [
+                re.fullmatch(r"M(\S+) (\S+)H(\S+)", node.get("d")).groups()
+                for node in svg.iter() if node.get("stroke-width") == "2"
+            ]
+            self.assertEqual(len(lines), 4)
+            for (a, y, b), (c, z, d), ratio in (
+                (*lines[:2], 4.5 / 12), (*lines[2:], 8 / 16)
+            ):
+                self.assertLess(float(y), 0)
+                self.assertGreater(float(z), 0)
+                self.assertAlmostEqual((float(d) - float(c)) / (float(b) - float(a)), ratio)
+
+    def test_sheet_uses_ordered_drawings_on_primary_only(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "model.py"
+            source.write_text(SHEET_MODEL, encoding="utf-8")
+            self.assertIsNone(self.render_model(source, *self.render_paths(root)))
+            bundle = self.bundle_root(root)
+            primary, leg = json.loads((bundle / "outputs.json").read_text())["outputs"]
+            self.assertEqual(list(primary)[-2:], ["drawing", "instructions"])
+            self.assertIs(primary["instructions"], True)
+            self.assertNotIn("instructions", leg)
+            self.assertFalse((bundle / "outputs/left-leg/instructions.svg").exists())
+            svg = ET.parse(bundle / "outputs/assembly/instructions.svg").getroot()
+            self.assertEqual(svg.get("viewBox"), "0 0 1200 1600")
+            for node in svg.iter():
+                if node is not svg:
+                    self.assertIn(node.tag.split("}")[-1], {"rect", "path", "g"})
+                self.assertIsNone(node.text)
+            def silhouettes(page):
+                return [n.get("d") for n in page.iter() if n.get("fill") == "#243d59"]
+            expected = []
+            for key in ("left-leg", "assembly"):
+                expected.extend(silhouettes(ET.parse(bundle / "outputs" / key / "drawing.svg")))
+            self.assertEqual(len(expected), 2)
+            self.assertEqual(silhouettes(svg), expected)
+
+    def test_instruction_pages_order_numbering_and_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "model.py"
+            source.write_text(
+                SHEET_MODEL + "\nresult = Design(result.outputs, instructions=["
+                "Sheet('Cut', drawings=[('left-leg', 'Leg')])] * 7 + "
+                "[Sheet('Fit', drawings=[('assembly', 'Front')])])\n",
+                encoding="utf-8",
+            )
+            bundle = self.bundle_root(root)
+            with mock.patch(
+                "renderer.worker._regular_file_size",
+                side_effect=lambda p: MAX_BUNDLE_BYTES if p.name == "instructions-8.svg" else 1,
+            ):
+                self.assertEqual(self.render_model(source, *self.render_paths(root)),
+                                 "bundle_too_large")
+            self.assertFalse(bundle.exists())
+            self.assertIsNone(render(root, Path(source.name), root / "dependencies", bundle))
+            primary, leg = json.loads((bundle / "outputs.json").read_text())["outputs"]
+            self.assertEqual(list(primary)[-3:], ["drawing", "instructions", "instruction_pages"])
+            self.assertIs(primary["instructions"], True)
+            self.assertEqual(primary["instruction_pages"], 8)
+            self.assertNotIn("instruction_pages", leg)
+            self.assertNotIn("instructions", leg)
+            pages = [bundle / "outputs/assembly/instructions.svg"]
+            pages.extend(pages[0].with_name(f"instructions-{i}.svg") for i in range(2, 9))
+            self.assertEqual(set(bundle.rglob("instructions*.svg")), set(pages))
+            for number, path in enumerate(pages, 1):
+                svg = ET.parse(path).getroot()
+                header = next(
+                    group for group in svg.findall(".//{*}g")
+                    if [node.get("d") for node in group[:-1]]
+                    == [_LETTERS[c] for c in "ASSEMBLY/0"]
+                )
+                self.assertEqual(header[-1].get("d"), _LETTERS[str(number)])
+                key = "left-leg" if number < 8 else "assembly"
+                drawing = ET.parse(bundle / "outputs" / key / "drawing.svg")
+                silhouette = ".//*[@fill='#243d59']"
+                self.assertEqual(svg.find(silhouette).get("d"), drawing.find(silhouette).get("d"))
+
+    def test_instruction_page_validation(self) -> None:
+        leg = Output("leg", "part", object(), True, drawing=Drawing("front", [Overall("x")]))
+        page = Sheet("Bench", drawings=[("leg", "Detail")])
+        missing = Sheet("Other", drawings=[("missing", "Detail")])
+        for pages in ([], [page] * 9, [page, missing]):
+            with self.assertRaises(ValueError):
+                Design([leg], instructions=pages)
+        with self.assertRaises(TypeError):
+            Design([leg], instructions=[page, None])
+        pages = [page]
+        design = Design([leg], instructions=pages)
+        pages.clear()
+        self.assertEqual(design.sheets, (page,))
+
+    def test_sheet_without_primary_drawing_counts_toward_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "model.py"
+            source.write_text(
+                "import cadquery as cq\n"
+                "from faktory_design.v1 import Design, Drawing, Output, Overall, Sheet\n"
+                "box = cq.Workplane().box(5, 6, 7)\n"
+                "result = Design([Output('main', 'part', box, True), "
+                "Output('leg', 'part', box, drawing=Drawing('front', [Overall('x')]))], "
+                "instructions=Sheet('Bench', drawings=[('leg', 'Detail')]))\n",
+                encoding="utf-8",
+            )
+            with mock.patch("renderer.worker.MAX_INSTRUCTIONS_BYTES", 1):
+                self.assertEqual(self.render_model(source, *self.render_paths(root)),
+                                 "svg_export_failed")
+            bundle = self.bundle_root(root)
+            self.assertFalse(bundle.exists())
+            with mock.patch(
+                "renderer.worker._regular_file_size",
+                side_effect=lambda p: MAX_BUNDLE_BYTES if p.name == "instructions.svg" else 1,
+            ):
+                self.assertEqual(render(root, Path(source.name), root / "dependencies", bundle),
+                                 "bundle_too_large")
+            self.assertFalse(bundle.exists())
+            self.assertIsNone(render(root, Path(source.name), root / "dependencies", bundle))
+            main, _ = json.loads((bundle / "outputs.json").read_text())["outputs"]
+            self.assertEqual(list(main)[-2:], ["facts", "instructions"])
+            self.assertTrue((bundle / "outputs/main/instructions.svg").is_file())
+
+    def test_sheet_validation_and_overflow(self) -> None:
+        drawings = [("leg", "Detail")]
+        with self.assertRaises(ValueError):
+            Design([Output("leg", "part", object(), True)],
+                   instructions=Sheet("Bench", drawings=drawings))
+        with self.assertRaises(ValueError):
+            Sheet("Bench", drawings=drawings, table=[("Part", "Qty"), ("Leg",)])
+        for options in ({"steps": [("Cut", "word " * 100)] * 4}, {"steps": [("Cut", "X"*60)]},
+                        {"table": [("Part", "Qty"), ("W"*60, "2")]},
+                        {"description": "<script>"}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                render_sheet(Sheet("Bench", drawings=drawings, **options), {"leg": ""})
 
     def test_multipart_design_produces_ordered_complete_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -581,7 +905,7 @@ class RendererTests(unittest.TestCase):
         with mock.patch(
             "renderer.worker._regular_file_size", side_effect=lambda _: next(exact_sizes)
         ):
-            self.assertTrue(_bundle_within_limit(Path("bundle"), (output,)))
+            self.assertTrue(_bundle_within_limit(Path("bundle"), Design([output])))
 
         adjacent_sizes = iter(
             [MAX_BUNDLE_BYTES + 1, *([0] * (expected_files - 1))]
@@ -590,7 +914,7 @@ class RendererTests(unittest.TestCase):
             "renderer.worker._regular_file_size",
             side_effect=lambda _: next(adjacent_sizes),
         ):
-            self.assertFalse(_bundle_within_limit(Path("bundle"), (output,)))
+            self.assertFalse(_bundle_within_limit(Path("bundle"), Design([output])))
         self.assertEqual(MAX_BUNDLE_BYTES, 192 * 1024 * 1024)
 
     def test_bundle_exact_limit_publishes_and_adjacent_size_cleans_temporary(self) -> None:
@@ -737,16 +1061,15 @@ class RendererTests(unittest.TestCase):
                 encoding="utf-8",
             )
             glb, svg, facts = self.render_paths(root)
-            generated = '<svg width="640.0" height="480.0"></svg>'
-            with mock.patch("renderer.worker._get_svg", return_value=generated) as get_svg:
+            with mock.patch("renderer.worker._project", wraps=_project) as project:
                 self.assertIsNone(self.render_model(source, glb, svg, facts))
 
-            self.assertEqual(get_svg.call_count, 7)
+            self.assertEqual(project.call_count, 7)
             self.assertEqual(
-                [call.args[1:] for call in get_svg.call_args_list],
+                [call.args[1:] for call in project.call_args_list],
                 [(direction, screen_right) for _, direction, screen_right in expected],
             )
-            self.assertEqual(svg.read_text(encoding="utf-8"), generated)
+            self.assertEqual(svg.read_bytes(), self.projection_paths(root)[0].read_bytes())
 
     def test_principal_views_have_conventional_roll_and_handedness(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

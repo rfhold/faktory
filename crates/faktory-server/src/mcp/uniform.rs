@@ -11,6 +11,15 @@ use crate::model::{
     validate_model_id,
 };
 
+const GLB_MIME: &str = "model/gltf-binary";
+const PDF_MIME: &str = "application/pdf";
+const SVG_MIME: &str = "image/svg+xml";
+const DRAWINGS: [(&str, &str); 2] = [("drawing.svg", SVG_MIME), ("drawing.png", "image/png")];
+const INSTRUCTIONS: [(&str, &str); 2] = [
+    ("instructions.svg", SVG_MIME),
+    ("instructions.png", "image/png"),
+];
+
 impl ServerHandler for FaktoryMcp {
     fn server_info(&self) -> ServerInfo {
         ServerInfo::new("faktory", "0.2.6")
@@ -125,6 +134,28 @@ impl ServerHandler for FaktoryMcp {
                     "text/plain",
                 ),
                 (
+                    "faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/model.glb",
+                    "Last successful render output",
+                    GLB_MIME,
+                ),
+                ("faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/print", "Signed printable STL link", "application/json"),
+                ("faktory://models/{model_id}/revisions/{revision}/print-set", "Signed printable ZIP link", "application/json"),
+                (
+                    "faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/drawing.svg",
+                    "Dimensioned drawing",
+                    SVG_MIME,
+                ),
+                (
+                    "faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/drawing.png",
+                    "Dimensioned drawing preview",
+                    "image/png",
+                ),
+                ("faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/instructions.svg", "Instruction sheet", SVG_MIME),
+                ("faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/instructions.pdf", "Instruction document", PDF_MIME),
+                ("faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/instructions.png", "Instruction sheet preview", "image/png"),
+                ("faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/instructions-{page}.svg", "Instruction pages 2 to 8", SVG_MIME),
+                ("faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/instructions-{page}.png", "Instruction previews 2 to 8", "image/png"),
+                (
                     "faktory://models/{model_id}/hints",
                     "Editable hints body",
                     "text/plain",
@@ -139,6 +170,31 @@ impl ServerHandler for FaktoryMcp {
                     "Release metadata and exact closure",
                     "application/json",
                 ),
+                (
+                    "faktory://models/{model_id}/releases/{version}/outputs",
+                    "Published release outputs",
+                    "application/json",
+                ),
+                (
+                    "faktory://models/{model_id}/releases/{version}/outputs/{output_id}/model.glb",
+                    "Published release render output",
+                    GLB_MIME,
+                ),
+                (
+                    "faktory://models/{model_id}/releases/{version}/outputs/{output_id}/drawing.svg",
+                    "Published dimensioned drawing",
+                    SVG_MIME,
+                ),
+                (
+                    "faktory://models/{model_id}/releases/{version}/outputs/{output_id}/drawing.png",
+                    "Published dimensioned drawing preview",
+                    "image/png",
+                ),
+                ("faktory://models/{model_id}/releases/{version}/outputs/{output_id}/instructions.svg", "Published instruction sheet", SVG_MIME),
+                ("faktory://models/{model_id}/releases/{version}/outputs/{output_id}/instructions.pdf", "Published instruction document", PDF_MIME),
+                ("faktory://models/{model_id}/releases/{version}/outputs/{output_id}/instructions.png", "Published instruction sheet preview", "image/png"),
+                ("faktory://models/{model_id}/releases/{version}/outputs/{output_id}/instructions-{page}.svg", "Published instruction pages 2 to 8", SVG_MIME),
+                ("faktory://models/{model_id}/releases/{version}/outputs/{output_id}/instructions-{page}.png", "Published instruction previews 2 to 8", "image/png"),
                 (
                     "faktory://models/{model_id}/views",
                     "View collection",
@@ -306,6 +362,61 @@ fn image_resource(uri: &str, image: &str, metadata: Value) -> McpResourceResult 
     }
 }
 
+fn page_links(
+    base: &str,
+    outputs: &[crate::model::ModelOutputSummaryRecord],
+) -> (Vec<Value>, Vec<Value>, Option<Value>) {
+    let mut links = Vec::new();
+    let mut instructions = Vec::new();
+    let mut pdf = None;
+    for output in outputs {
+        let link = |(file, mime): (&str, &str)| {
+            json!({
+                "output_id": output.output_id,
+                "uri": format!("{base}/{}/{file}", output.output_id),
+                "mimeType": mime,
+            })
+        };
+        if output.drawing {
+            links.extend(DRAWINGS.map(link));
+        }
+        if output.instructions {
+            pdf = Some(link(("instructions.pdf", PDF_MIME)));
+            for page in 1..=output.instruction_pages.unwrap_or(1) {
+                for (name, mime) in INSTRUCTIONS {
+                    let file = if page == 1 {
+                        name.to_owned()
+                    } else {
+                        name.replace('.', &format!("-{page}."))
+                    };
+                    let mut item = link((&file, mime));
+                    item["page"] = json!(page);
+                    instructions.push(item);
+                }
+            }
+        }
+    }
+    (links, instructions, pdf)
+}
+
+fn page_file(file: &str) -> Option<(Option<u8>, &'static str)> {
+    let (stem, ext) = file.rsplit_once('.')?;
+    let mime = match ext {
+        "svg" => SVG_MIME,
+        "png" => "image/png",
+        _ => return None,
+    };
+    let page = match stem {
+        "drawing" => None,
+        "instructions" => Some(1),
+        _ => match stem.strip_prefix("instructions-")?.as_bytes() {
+            [digit @ b'2'..=b'8'] => Some(digit - b'0'),
+            _ => return None,
+        },
+    };
+    Some((page, mime))
+}
+
 fn image_links(model: &ModelRecord) -> Vec<String> {
     let mut links = Vec::new();
     for output in model.effective_outputs() {
@@ -344,13 +455,110 @@ impl FaktoryMcp {
         }
         let segments = parts(uri)?;
         let id = segments[0];
+        let print = match &segments[1..] {
+            ["revisions", revision, "outputs", output_id, "print"] => {
+                Some((*revision, Some(*output_id)))
+            }
+            ["revisions", revision, "print-set"] => Some((*revision, None)),
+            _ => None,
+        };
+        if let Some((revision, output)) = print {
+            let link = self
+                .prints
+                .issue(&self.repository, id, revision, output)
+                .await?;
+            return Ok(json_resource(uri, link));
+        }
+        if let [scope, key, "outputs", output_id, "instructions.pdf"] = &segments[1..] {
+            let pdf = self
+                .repository
+                .instruction_pdf(id, scope, key, output_id)
+                .await?;
+            return Ok(McpResourceResult {
+                raw: json!({"contents":[{"uri":uri,"mimeType":PDF_MIME,"blob":BASE64.encode(pdf)}]}),
+            });
+        }
+        if let [scope, key, "outputs", output_id, file] = &segments[1..]
+            && let Some((page, mime)) = page_file(file)
+        {
+            let png = mime == "image/png";
+            let bytes = match (*scope, page) {
+                ("revisions", Some(number)) => {
+                    self.repository
+                        .instructions_output(id, key, output_id, number, png)
+                        .await?
+                }
+                ("revisions", None) => {
+                    self.repository
+                        .drawing_output(id, key, output_id, png)
+                        .await?
+                }
+                ("releases", _) => {
+                    let version = Version::parse(key).map_err(|_| RepositoryError::Invalid)?;
+                    if let Some(number) = page {
+                        self.repository
+                            .release_instructions_output(id, &version, output_id, number, png)
+                            .await?
+                    } else {
+                        self.repository
+                            .release_drawing_output(id, &version, output_id, png)
+                            .await?
+                    }
+                }
+                _ => return Err(RepositoryError::Invalid),
+            };
+            return Ok(McpResourceResult {
+                raw: json!({"contents":[{"uri":uri,"mimeType":mime,"blob":BASE64.encode(bytes)}]}),
+            });
+        }
+        let glb = match &segments[1..] {
+            ["revisions", revision, "outputs", output_id, "model.glb"] => Some(
+                self.repository
+                    .geometry_output(id, revision, output_id)
+                    .await?,
+            ),
+            ["releases", version, "outputs", output_id, "model.glb"] => {
+                let version = Version::parse(version).map_err(|_| RepositoryError::Invalid)?;
+                Some(
+                    self.repository
+                        .release_geometry_output(id, &version, output_id)
+                        .await?,
+                )
+            }
+            _ => None,
+        };
+        if let Some(glb) = glb {
+            if glb.len() > crate::render::MAX_GLB_BYTES {
+                return Err(RepositoryError::Corrupt);
+            }
+            return Ok(McpResourceResult {
+                raw: json!({"contents":[{"uri":uri,"mimeType":GLB_MIME,"blob":BASE64.encode(glb)}]}),
+            });
+        }
         let model = self.repository.get_model(id).await?.record;
         let base = model_uri(id);
         let desired = model.desired_source_revision.clone();
         let metadata = json!({"model_id":id,"revision":desired});
         let value = match &segments[1..] {
             [] => {
-                json!({"model":model,"uri":base,"project_uri":format!("{base}/project"),"open_uri":format!("{base}/open"),"files_uri":format!("{base}/files"),"hints_uri":format!("{base}/hints"),"releases_uri":format!("{base}/releases"),"views_uri":format!("{base}/views"),"images":image_links(&model)})
+                let revision = &model.current_successful_source_revision;
+                let outputs = model.effective_outputs();
+                let print_outputs: Vec<_> = outputs.iter().filter(|o| o.printable == Some(true)).map(|o| {
+                    json!({"output_id":o.output_id,"uri":format!("{base}/revisions/{revision}/outputs/{}/print",o.output_id)})
+                }).collect();
+                let print_set_uri = (!print_outputs.is_empty())
+                    .then(|| format!("{base}/revisions/{revision}/print-set"));
+                let (drawing_outputs, instruction_outputs, instruction_pdf) =
+                    page_links(&format!("{base}/revisions/{revision}/outputs"), &outputs);
+                let glb_outputs = outputs
+                    .iter()
+                    .filter(|_| !revision.is_empty())
+                    .map(|output| {
+                        let output_id = &output.output_id;
+                        json!({"output_id":output_id,"uri":format!("{base}/revisions/{revision}/outputs/{output_id}/model.glb"),"mimeType":GLB_MIME})
+                    })
+                    .collect::<Vec<_>>();
+                json!({"model":model,"uri":base,"project_uri":format!("{base}/project"),"open_uri":format!("{base}/open"),"files_uri":format!("{base}/files"),"hints_uri":format!("{base}/hints"),"releases_uri":format!("{base}/releases"),"views_uri":format!("{base}/views"),"images":image_links(&model),"glb_outputs":glb_outputs,"drawing_outputs":drawing_outputs,"instruction_outputs":instruction_outputs,"instruction_pdf":instruction_pdf,"print_outputs":print_outputs,"print_set_uri":print_set_uri})
             }
             ["project"] => {
                 let project = desired_project(&self.repository, id, &desired).await?;
@@ -396,6 +604,17 @@ impl FaktoryMcp {
             }
             ["releases"] => {
                 json!({"model_id":id,"releases":self.repository.list_model_releases(id).await?.iter().map(|release| json!({"release":model_release_value(release),"uri":format!("{base}/releases/{}",release.version)})).collect::<Vec<_>>()})
+            }
+            ["releases", version, "outputs"] => {
+                let version = Version::parse(version).map_err(|_| RepositoryError::Invalid)?;
+                let (revision, outputs) = self.repository.release_outputs(id, &version).await?;
+                let glb_outputs: Vec<_> = outputs.iter().map(|output| {
+                    let output_id = &output.output_id;
+                    json!({"output_id":output_id,"primary":output.primary,"uri":format!("{base}/releases/{version}/outputs/{output_id}/model.glb"),"mimeType":GLB_MIME})
+                }).collect();
+                let (drawing_outputs, instruction_outputs, instruction_pdf) =
+                    page_links(&format!("{base}/releases/{version}/outputs"), &outputs);
+                json!({"model_id":id,"version":version,"project_revision":revision,"glb_outputs":glb_outputs,"drawing_outputs":drawing_outputs,"instruction_outputs":instruction_outputs,"instruction_pdf":instruction_pdf})
             }
             ["releases", version] => {
                 let input = ModelReleaseGetInput {
@@ -668,6 +887,17 @@ impl FaktoryMcp {
                 .await
             }
             ("query", "model.grep") => workspace::model_grep(&self.repository, &parse(call)?).await,
+            ("query", "model.print") => {
+                let input: PrintInput = parse(call)?;
+                self.prints
+                    .issue(
+                        &self.repository,
+                        &input.model_id,
+                        &input.revision,
+                        input.output_id.as_deref(),
+                    )
+                    .await
+            }
             ("query", "view.render") => {
                 let input: ViewIdInput = parse(call)?;
                 return Ok(
@@ -691,6 +921,19 @@ impl FaktoryMcp {
             Err(error) => tool_error(error),
         })
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrintInput {
+    model_id: String,
+    revision: String,
+    #[serde(default, deserialize_with = "present_output")]
+    output_id: Option<String>,
+}
+
+fn present_output<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1032,9 +1275,11 @@ pub(super) fn definitions() -> Vec<McpToolDefinition> {
         ),
         definition(
             "query",
-            "Exceptional bounded glob/grep search or on-demand saved-view rendering. Ordinary reads and stored images use resources.",
+            "Search, render a saved view, or request a five-minute print link. Omit output_id for a ZIP of all printable outputs.",
             true,
-            json!({"type":"object","oneOf":[variant("model.glob",model_glob_definition().input_schema),variant("model.grep",model_grep_definition().input_schema),variant("view.render",view_id)]}),
+            json!({"type":"object","oneOf":[variant("model.glob",model_glob_definition().input_schema),variant("model.grep",model_grep_definition().input_schema),variant("view.render",view_id),
+                variant("model.print",object(json!({"model_id":model_id_property(),"revision":revision_schema("Exact current successful revision."),"output_id":model_id_property()}),&["model_id","revision"]))
+            ]}),
         ),
     ]
 }
@@ -1055,19 +1300,225 @@ mod tests {
     use std::time::Duration;
     use tower::ServiceExt as _;
 
+    fn render_config() -> RenderConfig {
+        RenderConfig {
+            command: vec!["unused".to_owned()],
+            queue_capacity: 32,
+            concurrency: 1,
+            timeout: Duration::from_secs(1),
+            max_output_bytes: 1024,
+        }
+    }
+
     fn server(repository: &Repository) -> FaktoryMcp {
-        let renders = RenderQueue::start(
-            repository.clone(),
-            RenderConfig {
-                command: vec!["unused".to_owned()],
-                queue_capacity: 32,
-                concurrency: 1,
-                timeout: Duration::from_secs(1),
-                max_output_bytes: 1024,
-            },
-        )
+        let renders = RenderQueue::start(repository.clone(), render_config()).unwrap();
+        FaktoryMcp::new(repository.clone(), renders, "https://example.org").unwrap()
+    }
+
+    async fn print_fixture() -> (FaktoryMcp, String, Bytes) {
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let model = repository
+            .create_model("part", "Part", b"alpha")
+            .await
+            .unwrap();
+        let revision = model.desired_source_revision;
+        let mut rendered = rendered_output(valid_projection_png());
+        for id in ["left", "right", "hidden"] {
+            let mut part = rendered.outputs[0].clone();
+            part.summary.primary = false;
+            part.summary.output_id = id.into();
+            part.summary.printable = Some(id != "hidden");
+            part.shaded = None;
+            rendered.outputs.push(part);
+        }
+        rendered.manifest = crate::model::OutputManifest {
+            format: crate::model::OutputManifest::FORMAT.into(),
+            outputs: rendered.outputs.iter().map(|o| o.summary.clone()).collect(),
+        }
+        .canonical_bytes()
         .unwrap();
-        FaktoryMcp::new(repository.clone(), renders).unwrap()
+        repository
+            .complete_render("part", &revision, rendered)
+            .await
+            .unwrap();
+        let mut data = vec![0; 134];
+        data[80..84].copy_from_slice(&1_u32.to_le_bytes());
+        let data = Bytes::from(data);
+        for id in ["left", "right"] {
+            repository
+                .cache_stl("part", &revision, id, data.clone())
+                .await
+                .unwrap();
+        }
+        (server(&repository), revision, data)
+    }
+
+    #[tokio::test]
+    async fn print_query_limits_active_downloads_and_rejects_null_selection() {
+        let (server, revision, _) = print_fixture().await;
+        let router = server.print_router(crate::render::StlCoordinator::new(
+            server.repository.clone(),
+            render_config(),
+            &server.renders,
+        ));
+        let query = |output_id: Value| {
+            rpc(
+                &server,
+                "tools/call",
+                json!({"name":"query","arguments":{"action":"model.print","input":{"model_id":"part","revision":revision,"output_id":output_id}}}),
+            )
+        };
+        assert!(query(Value::Null).await["error"].is_object());
+        assert_eq!(query(json!("hidden")).await["result"]["isError"], true);
+        let response = query(json!("right")).await;
+        let link = &response["result"]["structuredContent"];
+        assert_eq!(link["filename"], "part-right.stl");
+        let fetch = || {
+            router.clone().oneshot(
+                Request::builder()
+                    .uri(link["url"].as_str().unwrap())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let first = fetch().await.unwrap();
+        let second = fetch().await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(second.status(), StatusCode::OK);
+        assert_eq!(
+            fetch().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(first);
+        assert_eq!(fetch().await.unwrap().status(), StatusCode::OK);
+    }
+
+    async fn check_save_page(router: axum::Router, url: &str) {
+        let fetch = |uri: &str| {
+            router
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        };
+        let save = url.replace("/print?", "/print/save?");
+        let page = fetch(&save).await.unwrap();
+        assert_eq!(page.headers()["referrer-policy"], "no-referrer");
+        let html = to_bytes(page.into_body(), 4096).await.unwrap();
+        assert!(
+            std::str::from_utf8(&html)
+                .unwrap()
+                .contains(url.trim_start_matches("https://example.org"))
+        );
+        assert_eq!(
+            fetch(&format!("{save}x")).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn signed_print_resources_and_query_scope_stl_and_zip_to_current_printable_outputs() {
+        use std::io::{Cursor, Read as _};
+        let (server, revision, data) = print_fixture().await;
+        let router = server.print_router(crate::render::StlCoordinator::new(
+            server.repository.clone(),
+            render_config(),
+            &server.renders,
+        ));
+        let fetch = |url: &str| {
+            router.clone().oneshot(
+                Request::builder()
+                    .uri(url)
+                    .header("cookie", "session=unused")
+                    .header("authorization", "Bearer unused")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let read = |uri: Value| rpc(&server, "resources/read", json!({"uri":uri}));
+        let decode = |v: Value| {
+            serde_json::from_str::<Value>(v["result"]["contents"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+        let index = decode(read(json!("faktory://models/part")).await);
+        let base = format!("faktory://models/part/revisions/{revision}");
+        assert_eq!(
+            index["print_outputs"],
+            json!([
+                {"output_id":"left","uri":format!("{base}/outputs/left/print")},
+                {"output_id":"right","uri":format!("{base}/outputs/right/print")}
+            ])
+        );
+        for id in ["primary", "hidden", "absent"] {
+            assert!(read(json!(format!("{base}/outputs/{id}/print"))).await["error"].is_object());
+        }
+        let single = decode(read(index["print_outputs"][0]["uri"].clone()).await);
+        assert_eq!(single["filename"], "part-left.stl");
+        let url = single["url"].as_str().unwrap();
+        assert!(url.starts_with("https://example.org/print?token="));
+        check_save_page(router.clone(), url).await;
+        let stl = fetch(url).await.unwrap();
+        assert_eq!(stl.headers()["content-type"], "model/stl");
+        assert_eq!(to_bytes(stl.into_body(), 1024).await.unwrap(), data);
+        for bad in ["/print".to_owned(), format!("{url}x")] {
+            assert_eq!(fetch(&bad).await.unwrap().status(), StatusCode::FORBIDDEN);
+        }
+        let set = decode(read(index["print_set_uri"].clone()).await);
+        let query = rpc(&server,"tools/call",json!({"name":"query","arguments":{"action":"model.print","input":{"model_id":"part","revision":revision}}})).await;
+        assert_eq!(
+            query["result"]["structuredContent"]["filename"],
+            "part-print-set.zip"
+        );
+        let zip = fetch(set["url"].as_str().unwrap()).await.unwrap();
+        assert_eq!(zip.headers()["content-type"], "application/zip");
+        assert_eq!(zip.headers()["cache-control"], "private, no-store");
+        let mut archive =
+            zip::ZipArchive::new(Cursor::new(to_bytes(zip.into_body(), 2048).await.unwrap()))
+                .unwrap();
+        assert_eq!(archive.len(), 2);
+        for name in ["part-left.stl", "part-right.stl"] {
+            let mut bytes = vec![];
+            archive
+                .by_name(name)
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert_eq!(bytes, data);
+        }
+        replace_print_model(&server, &revision).await;
+        assert_eq!(fetch(url).await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            fetch(set["url"].as_str().unwrap()).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(read(index["print_set_uri"].clone()).await["error"].is_object());
+        let old = decode(read(json!("faktory://models/part")).await);
+        assert_eq!(old["print_outputs"], json!([]));
+        assert!(old["print_set_uri"].is_null());
+    }
+
+    async fn replace_print_model(server: &FaktoryMcp, revision: &str) {
+        let next = server
+            .repository
+            .edit_model(
+                "part",
+                revision,
+                None,
+                Some(&[crate::model::SourcePatch {
+                    old: "alpha".into(),
+                    new: "beta".into(),
+                }]),
+            )
+            .await
+            .unwrap()
+            .record;
+        server
+            .repository
+            .complete_render(
+                "part",
+                &next.desired_source_revision,
+                rendered_output(valid_projection_png()),
+            )
+            .await
+            .unwrap();
     }
 
     async fn rpc(server: &FaktoryMcp, method: &str, mut params: Value) -> Value {
@@ -1337,9 +1788,28 @@ mod tests {
                 "faktory://models/{model_id}/files",
                 "faktory://models/{model_id}/files/{path}",
                 "faktory://models/{model_id}/revisions/{revision}/files/{path}",
+                "faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/model.glb",
+                "faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/print",
+                "faktory://models/{model_id}/revisions/{revision}/print-set",
+                "faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/drawing.svg",
+                "faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/drawing.png",
+                "faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/instructions.svg",
+                "faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/instructions.pdf",
+                "faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/instructions.png",
+                "faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/instructions-{page}.svg",
+                "faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/instructions-{page}.png",
                 "faktory://models/{model_id}/hints",
                 "faktory://models/{model_id}/releases",
                 "faktory://models/{model_id}/releases/{version}",
+                "faktory://models/{model_id}/releases/{version}/outputs",
+                "faktory://models/{model_id}/releases/{version}/outputs/{output_id}/model.glb",
+                "faktory://models/{model_id}/releases/{version}/outputs/{output_id}/drawing.svg",
+                "faktory://models/{model_id}/releases/{version}/outputs/{output_id}/drawing.png",
+                "faktory://models/{model_id}/releases/{version}/outputs/{output_id}/instructions.svg",
+                "faktory://models/{model_id}/releases/{version}/outputs/{output_id}/instructions.pdf",
+                "faktory://models/{model_id}/releases/{version}/outputs/{output_id}/instructions.png",
+                "faktory://models/{model_id}/releases/{version}/outputs/{output_id}/instructions-{page}.svg",
+                "faktory://models/{model_id}/releases/{version}/outputs/{output_id}/instructions-{page}.png",
                 "faktory://models/{model_id}/views",
                 "faktory://models/{model_id}/views/{view_id}",
                 "faktory://models/{model_id}/views/{view_id}/image",
@@ -1542,6 +2012,163 @@ mod tests {
         );
     }
 
+    const FIRST_PAGE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1600"><rect width="1200" height="1600" fill="#041328"/></svg>"##;
+    const SECOND_PAGE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1600"><rect width="1200" height="1600" fill="#19334e"/></svg>"##;
+
+    async fn assert_pdf(server: &FaktoryMcp, index: &Value, base: &str) {
+        let uri = format!("{base}/primary/instructions.pdf");
+        assert_eq!(
+            index["instruction_pdf"],
+            json!({"output_id":"primary","uri":uri,"mimeType":PDF_MIME})
+        );
+        let response = rpc(server, "resources/read", json!({"uri":uri})).await;
+        let item = &response["result"]["contents"][0];
+        assert_eq!(item["uri"], uri);
+        assert_eq!(item["mimeType"], PDF_MIME);
+        assert!(
+            BASE64
+                .decode(item["blob"].as_str().unwrap())
+                .unwrap()
+                .starts_with(b"%PDF-")
+        );
+    }
+
+    fn with_drawing() -> crate::model::RenderedOutput {
+        let mut rendered = rendered_output(valid_projection_png());
+        let output = &mut rendered.outputs[0];
+        output.summary.drawing = true;
+        output.summary.instructions = true;
+        output.summary.instruction_pages = Some(2);
+        output.instructions = vec![
+            (
+                bytes::Bytes::from_static(FIRST_PAGE),
+                bytes::Bytes::from_static(b"sheet png"),
+            ),
+            (
+                bytes::Bytes::from_static(SECOND_PAGE),
+                bytes::Bytes::from_static(b"second png"),
+            ),
+        ];
+        let svg = bytes::Bytes::from_static(br#"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900"><rect width="1200" height="900" fill="navy"/></svg>"#);
+        let mut pixels = resvg::tiny_skia::Pixmap::new(1200, 900).unwrap();
+        pixels.fill(resvg::tiny_skia::Color::from_rgba8(0, 0, 128, 255));
+        output.drawing = Some((svg, pixels.encode_png().unwrap().into()));
+        rendered.manifest = crate::model::OutputManifest {
+            format: crate::model::OutputManifest::FORMAT.to_owned(),
+            outputs: vec![output.summary.clone()],
+        }
+        .canonical_bytes()
+        .unwrap();
+        rendered
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn glb_links_and_bytes_follow_the_current_successful_revision() {
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let model = repository
+            .create_model("part", "Part", b"alpha")
+            .await
+            .unwrap();
+        let server = server(&repository);
+        let base = "faktory://models/part";
+        let revision = &model.desired_source_revision;
+        let uri = format!("{base}/revisions/{revision}/outputs/primary/model.glb");
+        let resource = |uri: &str| json!({"uri":uri});
+        let model_value = |response: Value| {
+            serde_json::from_str::<Value>(
+                response["result"]["contents"][0]["text"].as_str().unwrap(),
+            )
+            .unwrap()
+        };
+
+        let before = rpc(&server, "resources/read", resource(base)).await;
+        let before = model_value(before);
+        assert_eq!(before["glb_outputs"], json!([]));
+        assert_eq!(before["drawing_outputs"], json!([]));
+        assert!(before["instruction_pdf"].is_null());
+        let missing = rpc(&server, "resources/read", resource(&uri)).await;
+        assert_eq!(missing["error"]["code"], -32602);
+        let rendered = with_drawing();
+        let (svg, png) = rendered.outputs[0].drawing.clone().unwrap();
+        let expected = rendered.outputs[0].glb.clone();
+        repository
+            .complete_render("part", revision, rendered)
+            .await
+            .unwrap();
+        let after = rpc(&server, "resources/read", resource(base)).await;
+        let after = model_value(after);
+        assert_pdf(
+            &server,
+            &after,
+            &format!("{base}/revisions/{revision}/outputs"),
+        )
+        .await;
+        let sheet = format!("{base}/revisions/{revision}/outputs/primary/instructions.png");
+        assert_eq!(after["instruction_outputs"][1]["uri"], sheet);
+        assert_eq!(after["instruction_outputs"][3]["page"], 2);
+        let second = &after["instruction_outputs"][3]["uri"];
+        let response = rpc(&server, "resources/read", json!({"uri":second})).await;
+        assert_eq!(
+            response["result"]["contents"][0]["blob"],
+            BASE64.encode(b"second png")
+        );
+        for suffix in ["0", "1", "02", "3", "9"] {
+            let bad = sheet.replace(".png", &format!("-{suffix}.png"));
+            assert!(
+                rpc(&server, "resources/read", resource(&bad))
+                    .await
+                    .get("error")
+                    .is_some()
+            );
+        }
+        let read = rpc(&server, "resources/read", resource(&sheet)).await;
+        assert_eq!(
+            read["result"]["contents"][0]["blob"],
+            BASE64.encode(b"sheet png")
+        );
+        for (i, (file, mime, bytes)) in [
+            ("drawing.svg", SVG_MIME, svg),
+            ("drawing.png", "image/png", png),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let link = &after["drawing_outputs"][i];
+            let target = format!("{base}/revisions/{revision}/outputs/primary/{file}");
+            assert_eq!(
+                link,
+                &json!({"output_id":"primary","uri":target,"mimeType":mime})
+            );
+            let response = rpc(&server, "resources/read", resource(&target)).await;
+            assert_eq!(
+                response["result"]["contents"][0],
+                json!({"uri":target,"mimeType":mime,"blob":BASE64.encode(bytes)})
+            );
+        }
+        assert_eq!(
+            after["glb_outputs"],
+            json!([{"output_id":"primary","uri":uri,"mimeType":GLB_MIME}])
+        );
+        let response = rpc(&server, "resources/read", resource(&uri)).await;
+        let content = &response["result"]["contents"][0];
+        assert_eq!(content["uri"], uri);
+        assert_eq!(content["mimeType"], GLB_MIME);
+        let decoded = BASE64.decode(content["blob"].as_str().unwrap()).unwrap();
+        assert_eq!(decoded.as_slice(), expected.as_ref());
+        for invalid in [
+            format!(
+                "{base}/revisions/{}/outputs/primary/model.glb",
+                "0".repeat(64)
+            ),
+            format!("{base}/revisions/{revision}/outputs/missing/model.glb"),
+            format!("{base}/revisions/{revision}/outputs/missing/instructions.pdf"),
+        ] {
+            let response = rpc(&server, "resources/read", resource(&invalid)).await;
+            assert_eq!(response["error"]["code"], -32602);
+        }
+    }
+
     #[tokio::test]
     async fn stored_images_are_binary_resources_and_query_preserves_semantic_images() {
         let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
@@ -1641,12 +2268,11 @@ mod tests {
             )
             .await
             .unwrap();
+        let rendered = with_drawing();
+        let (svg, png) = rendered.outputs[0].drawing.clone().unwrap();
+        let expected = rendered.outputs[0].glb.clone();
         repository
-            .complete_render(
-                "part",
-                &model.desired_source_revision,
-                rendered_output(valid_projection_png()),
-            )
+            .complete_render("part", &model.desired_source_revision, rendered)
             .await
             .unwrap();
         repository
@@ -1680,9 +2306,107 @@ mod tests {
             read["result"]["_meta"]["revision"],
             model.desired_source_revision
         );
+        let updated = repository
+            .edit_project(
+                "part",
+                &model.desired_source_revision,
+                None,
+                Some(
+                    &ProjectEdit::new(vec![ProjectOperation::FileTextSet {
+                        path: "main.py".to_owned(),
+                        content: "result = 2".to_owned(),
+                    }])
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        let updated_revision = &updated.record.desired_source_revision;
+        assert_ne!(updated_revision, &model.desired_source_revision);
+        repository
+            .complete_render(
+                "part",
+                updated_revision,
+                rendered_output(valid_projection_png()),
+            )
+            .await
+            .unwrap();
+        let index = "faktory://models/part/releases/1.0.0/outputs";
+        let uri = format!("{index}/primary/model.glb");
+        let response = rpc(&server, "resources/read", json!({"uri":index})).await;
+        let result: Value =
+            serde_json::from_str(response["result"]["contents"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(result["project_revision"], model.desired_source_revision);
+        let sheet = format!("{index}/primary/instructions.svg");
+        assert_pdf(&server, &result, index).await;
+        for revision in [&model.desired_source_revision, updated_revision] {
+            let target = format!(
+                "faktory://models/part/revisions/{revision}/outputs/primary/instructions.pdf"
+            );
+            assert_eq!(
+                rpc(&server, "resources/read", json!({"uri":target})).await["error"]["code"],
+                -32602
+            );
+        }
+        assert_eq!(result["instruction_outputs"][0]["uri"], sheet);
+        let response = rpc(
+            &server,
+            "resources/read",
+            json!({"uri":result["instruction_outputs"][2]["uri"]}),
+        )
+        .await;
+        assert_eq!(
+            response["result"]["contents"][0]["blob"],
+            BASE64.encode(SECOND_PAGE)
+        );
+        let read = rpc(&server, "resources/read", json!({"uri":sheet})).await;
+        assert_eq!(
+            read["result"]["contents"][0]["blob"],
+            BASE64.encode(FIRST_PAGE)
+        );
+        for (i, (file, bytes)) in [("drawing.svg", svg), ("drawing.png", png)]
+            .into_iter()
+            .enumerate()
+        {
+            let link = &result["drawing_outputs"][i]["uri"];
+            assert_eq!(link, &format!("{index}/primary/{file}"));
+            let response = rpc(&server, "resources/read", json!({"uri":link})).await;
+            assert_eq!(
+                response["result"]["contents"][0]["blob"],
+                BASE64.encode(bytes)
+            );
+            for revision in [&model.desired_source_revision, updated_revision] {
+                let target =
+                    format!("faktory://models/part/revisions/{revision}/outputs/primary/{file}");
+                let response = rpc(&server, "resources/read", json!({"uri":target})).await;
+                assert_eq!(response["error"]["code"], -32602);
+            }
+        }
+        assert_eq!(
+            result["glb_outputs"],
+            json!([{"output_id":"primary","primary":true,"uri":uri,"mimeType":GLB_MIME}])
+        );
+        let read = rpc(&server, "resources/read", json!({"uri":uri})).await;
+        let content = &read["result"]["contents"][0];
+        assert_eq!(content["mimeType"], GLB_MIME);
+        let decoded = BASE64.decode(content["blob"].as_str().unwrap()).unwrap();
+        assert_eq!(decoded.as_slice(), expected.as_ref());
+        for invalid in [
+            format!("{index}/missing/model.glb"),
+            uri.replace("1.0.0", "2.0.0"),
+            format!(
+                "faktory://models/part/revisions/{}/outputs/primary/model.glb",
+                model.desired_source_revision
+            ),
+        ] {
+            let read = rpc(&server, "resources/read", json!({"uri":invalid})).await;
+            assert_eq!(read["error"]["code"], -32602);
+        }
+        let key = crate::model::project::project_key("part", updated_revision);
         store
             .put(
-                &crate::model::project::project_key("part", &model.desired_source_revision),
+                &key,
                 bytes::Bytes::from_static(b"private corrupt source"),
                 PutCondition::Any,
             )
@@ -1696,7 +2420,6 @@ mod tests {
         .await;
         assert_eq!(read["error"]["code"], -32603);
         assert!(!read.to_string().contains("private corrupt source"));
-        let key = crate::model::project::project_key("part", &model.desired_source_revision);
         let etag = store.get(&key).await.unwrap().etag;
         store.delete(&key, &etag).await.unwrap();
         assert_eq!(

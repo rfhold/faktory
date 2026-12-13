@@ -24,7 +24,18 @@ When CIMD is enabled, Faktory can retrieve a client metadata document from an HT
 
 Pulumi creates one 256-bit OAuth wrapping key for each configured version. The keyring names one active version and retains older versions for encrypted database records. Version identifiers use unique DNS labels. The configuration accepts from 1 through 32 versions. Pulumi stores key material as secret state and projects it only through the `faktory-oauth-wrapping-keys` Secret. A secret-derived checksum rolls the server pod after a keyring change. The runtime rejects a keyring that cannot decrypt required OAuth signing state.
 
-Any authenticated MCP principal can create, discover, read, and edit model projects under the `faktory:use` scope. The same principal can read and publish immutable model releases. The principal can read one selected output's technical projection per resource call. Shaded projection and saved-view inspection remain primary-only. The MVP defines no narrower source-author or publisher role. Project source, dependency source, generated guidance, requirements, locks, and project docs remain MCP-only except selected sanitized companion presentation. MCP resources and tools expose canonical objects, not server filesystem paths or a second storage model. They expose no arbitrary object keys, Python execution arguments, renderer commands, storage credentials, GLB or STL bytes, or storage-internal metadata. PNG bytes appear only in authorized binary resources or semantic query results. Browser artifact URLs and browser sessions do not apply to MCP. [`protocol.md`](protocol.md) defines resource/tool results and errors. [`model-projects-dependencies.md`](model-projects-dependencies.md) defines project, dependency, and release semantics.
+Any authenticated MCP principal can create, discover, read, and edit model projects under the `faktory:use` scope. The same principal can read and publish immutable model releases. The principal can read one selected output's GLB or technical projection per resource call. Shaded projection and saved-view inspection remain primary-only. The MVP defines no narrower source-author or publisher role. Project source, dependency source, generated guidance, requirements, locks, and project docs remain MCP-only except selected sanitized companion presentation. MCP resources and tools expose canonical objects, not server filesystem paths or a second storage model. They expose no arbitrary object keys, Python execution arguments, renderer commands, storage credentials, STL bytes, or storage-internal metadata. GLB bytes appear only in authorized MCP binary resources and browser artifact responses. PNG bytes appear only in authorized binary resources or semantic query results. Browser artifact URLs and browser sessions do not apply to MCP. [`protocol.md`](protocol.md) defines resource/tool results and errors. [`model-projects-dependencies.md`](model-projects-dependencies.md) defines project, dependency, and release semantics.
+
+Dimensioned drawings, instruction sheets and instruction PDFs use the same MCP authorization as GLBs. Only an immutable published version grants access to its historical render through the release resource.
+
+## Print access
+
+MCP clients with `faktory:use` can request a [print link](protocol.md#print-links).
+The server derives the URL from `FAKTORY_PUBLIC_BASE_URL`. Anyone with the URL can start a download for five minutes.
+The server signs the model, exact revision, single output or complete set, and expiry with a process-local HMAC-SHA256 key.
+A restart invalidates prior links. The download route requires a valid signature even in disabled mode.
+Neither browser cookies nor OAuth tokens grant access to this route. The server excludes the query string from request spans.
+Only explicit `printable: true` outputs qualify. The server checks the current successful revision at issue, download, and response time.
 
 ## Visual Renderer Boundary
 

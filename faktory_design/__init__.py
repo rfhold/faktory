@@ -1,3 +1,3 @@
-from faktory_design.v1 import Design, Output
+from faktory_design.v1 import Arrow, Design, Drawing, Label, Lens, Linear, Output, Overall, Sheet
 
-__all__ = ["Design", "Output"]
+__all__ = ["Arrow", "Design", "Drawing", "Label", "Lens", "Linear", "Output", "Overall", "Sheet"]

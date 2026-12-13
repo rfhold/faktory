@@ -40,6 +40,53 @@ For orthographic views, `orthographic_scale` means the effective visible vertica
 
 `SetDefaultView` selects an existing view for the model. Deleting the default view clears `default_view_id`. All authenticated web users share the same views and may mutate them.
 
+## MCP Geometry
+
+The model metadata resource includes `glb_outputs`, an array of `output_id`, `uri`, and `mimeType` records. The array is empty before the first successful render.
+`resources/read` on `faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/model.glb` returns one standard binary resource with MIME type `model/gltf-binary` and a base64 `blob`.
+The resource serves stored GLB bytes up to 64 MiB before base64 encoding. A read never starts a render or an export.
+The revision URI serves only the current successful revision. If a replacement render fails, the last successful revision remains readable.
+`faktory://models/{model_id}/releases/{version}/outputs` lists a published release's `project_revision` and `glb_outputs`, with a `primary` flag for each output.
+Each link uses `faktory://models/{model_id}/releases/{version}/outputs/{output_id}/model.glb` and serves the exact published revision after the current render advances.
+Missing outputs, unknown releases, and historical revisions requested through the revision URI return the resource-not-found error.
+
+### Dimensioned drawings
+
+Both the model metadata and the published release output index include `drawing_outputs`.
+Each annotated output contributes two links with `output_id`, `uri`, and `mimeType`.
+The links use the same directory and revision rules as `model.glb`:
+
+| File | MCP MIME type | Contents |
+| --- | --- | --- |
+| `drawing.svg` | `image/svg+xml` | Vector drawing with outlined labels |
+| `drawing.png` | `image/png` | 1200 × 900 preview of the same drawing |
+
+`resources/read` returns the stored bytes as a base64 `blob`. Clients display the result without calculating dimensions or placing labels. The array is empty when no drawings are available.
+
+### Instruction sheets
+
+The model metadata and release output index expose `instruction_outputs` in page order. Each page has two primary-output links with a one-based `page` number: `instructions.svg` (`image/svg+xml`) and `instructions.png` (`image/png`) for page 1, then `instructions-2.svg` and `instructions-2.png` through page 8 as declared. An empty list means no instructions. Each 1200 × 1600 portrait page follows the binary read and revision rules for dimensioned drawings.
+
+`instruction_pdf` is `null` without instructions. Otherwise it contains `output_id`, `mimeType: "application/pdf"` and a `uri` ending in `/outputs/{output_id}/instructions.pdf`. Read that URI with `resources/read` for the complete document as a base64 `blob` (64 MiB maximum before encoding). Faktory converts the stored vector sheets in order and adds selectable text for the built-in lettering. The release URI uses the published revision even after another render succeeds.
+
+## Print links
+
+`faktory://models/{model_id}` lists printable outputs in `print_outputs` as `{output_id, uri}` objects in manifest order.
+`print_set_uri` points to the complete ZIP or holds `null` when the list is empty.
+For sandboxed viewers, open `/print/save` in a separate tab with the same signed query as `/print`. The no-store page starts the attachment request and provides a retry link. The attachment endpoint checks the grant and current revision on every request.
+Read either resource with `resources/read` for JSON `{url, filename}`:
+
+- `faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/print`
+- `faktory://models/{model_id}/revisions/{revision}/print-set`
+
+The `query` tool accepts `{"action":"model.print","input":{"model_id":"part","revision":"<current_successful_source_revision>","output_id":"left"}}` for the same result.
+Omit `output_id` for the complete ZIP. The server accepts only the exact current successful revision.
+
+`GET /print?token=…` returns a `model/stl` or `application/zip` attachment with `Cache-Control: private, no-store`.
+Single files and ZIP entries use `{model_id}-{output_id}.stl`. The archive uses `{model_id}-print-set.zip`.
+Invalid or expired links return `403`. Obsolete selections return `404`. Oversize sets return `413`.
+Export failures follow the STL status codes below.
+
 ## Artifact HTTP
 
 Project files, dependency source, generated guidance, requirements, locks, geometry, preview, projection, and companion content never travel in protobuf messages.

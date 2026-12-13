@@ -30,7 +30,7 @@ fn server() -> FaktoryMcp {
         },
     )
     .unwrap();
-    FaktoryMcp::new(repository, renders).unwrap()
+    FaktoryMcp::new(repository, renders, "https://example.org").unwrap()
 }
 
 fn request(method: &str, mut params: Value) -> Request<Body> {
@@ -202,7 +202,7 @@ async fn http_tools_preserve_uniform_names_and_schema_snapshot() {
         crate::model::project::hex_digest(Sha256::digest(serde_json::to_vec(&schemas).unwrap()));
     assert_eq!(
         digest,
-        "fc5f93c3e913ca54a736c578f426ceea595b4295c8eb948347852be380f551d5"
+        "8f14b0c078c98ea8a9cd671efc4c2c47ca4b4433645652d768ada531452b3e26"
     );
 }
 

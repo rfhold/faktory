@@ -21,15 +21,19 @@ use tokio::{
 };
 
 use crate::model::{
-    GeometryFactsRecord, OutputManifest, RenderedModelOutput, RenderedOutput, Repository,
-    RepositoryError, ShadedProjectionImages, TechnicalProjection, TechnicalProjectionImages,
-    validate_geometry_facts, validate_output_summaries,
+    GeometryFactsRecord, ModelOutputSummaryRecord, OutputManifest, Page, RenderedModelOutput,
+    RenderedOutput, Repository, RepositoryError, ShadedProjectionImages, TechnicalProjection,
+    TechnicalProjectionImages, validate_geometry_facts, validate_output_summaries,
 };
 use crate::visual::{UnavailableVisualRenderer, VisualCoordinator, VisualRendererError};
 
 pub(crate) const PROJECTION_WIDTH: u32 = 640;
 pub(crate) const PROJECTION_HEIGHT: u32 = 480;
 pub(crate) const MAX_PROJECTION_IMAGE_BYTES: usize = 512 * 1024;
+const MAX_DRAWING_SVG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DRAWING_PNG_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_INSTRUCTIONS_SVG_BYTES: usize = 8 * 1024 * 1024;
+const MAX_INSTRUCTIONS_PNG_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_VISUAL_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_GLB_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_STL_BYTES: usize = 64 * 1024 * 1024;
@@ -700,6 +704,7 @@ async fn read_rendered_bundle(
         let root = output_root.join("outputs").join(&summary.output_id);
         let glb = read_glb(&root.join("model.glb"), max_bytes).await?;
         let preview = read_svg(&root.join("preview.svg"), max_bytes).await?;
+        let (drawing, instructions) = read_pages(&root, &summary, max_bytes).await?;
         let facts = read_facts(&root.join("facts.json"), max_bytes).await?;
         if facts != summary.facts {
             return Err("rendered facts do not match output manifest");
@@ -736,6 +741,8 @@ async fn read_rendered_bundle(
             summary,
             glb,
             preview,
+            drawing,
+            instructions,
             projections,
             shaded,
         });
@@ -753,6 +760,9 @@ async fn validate_bundle_size(
         let root = output_root.join("outputs").join(&summary.output_id);
         for relative in ["model.glb", "preview.svg", "facts.json"] {
             add_bundle_file_size(&mut total, &root.join(relative)).await?;
+        }
+        for page in summary.pages() {
+            add_bundle_file_size(&mut total, &root.join(page.filename(false))).await?;
         }
         for projection in TechnicalProjection::ALL {
             add_bundle_file_size(
@@ -968,15 +978,153 @@ async fn render_shaded(
     })
 }
 
+async fn read_pages(
+    root: &Path,
+    summary: &ModelOutputSummaryRecord,
+    max_bytes: usize,
+) -> Result<(Option<(Bytes, Bytes)>, Vec<(Bytes, Bytes)>), &'static str> {
+    let mut drawing = None;
+    let mut instructions = Vec::new();
+    for page in summary.pages() {
+        let limit = match page {
+            Page::Drawing => MAX_DRAWING_SVG_BYTES,
+            Page::Instructions(_) => MAX_INSTRUCTIONS_SVG_BYTES,
+        };
+        let svg = read_bounded(
+            &root.join(page.filename(false)),
+            max_bytes.min(limit),
+            "renderer produced no drawing",
+            "rendered drawing",
+        )
+        .await?;
+        let png = rasterize_page(&svg, page)?;
+        match page {
+            Page::Drawing => drawing = Some((svg, png)),
+            Page::Instructions(_) => instructions.push((svg, png)),
+        }
+    }
+    Ok((drawing, instructions))
+}
+
+fn drawing_attribute(name: &str, value: &str) -> bool {
+    let number = |s: &str| s.parse::<f32>().is_ok_and(|n| n.abs() <= 1_000_000.0);
+    match name {
+        "fill" | "stroke" => {
+            matches!(value, "none" | "white" | "black")
+                || value.strip_prefix('#').is_some_and(|hex| {
+                    matches!(hex.len(), 3 | 6) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        }
+        "stroke-linecap" => matches!(value, "butt" | "round" | "square"),
+        "stroke-linejoin" => matches!(value, "miter" | "round" | "bevel"),
+        "fill-rule" => matches!(value, "nonzero" | "evenodd"),
+        "stroke-dasharray" => {
+            value == "none"
+                || value.len() <= 128
+                    && value.split([',', ' ']).filter(|s| !s.is_empty()).all(|s| {
+                        s.parse::<f32>()
+                            .is_ok_and(|n| (0.1..=10_000.0).contains(&n))
+                    })
+        }
+        "opacity" | "fill-opacity" | "stroke-opacity" => {
+            value.parse::<f32>().is_ok_and(|n| (0.0..=1.0).contains(&n))
+        }
+        "x" | "y" | "width" | "height" | "x1" | "x2" | "y1" | "y2" | "cx" | "cy" | "r" | "rx"
+        | "ry" | "stroke-width" | "stroke-dashoffset" | "stroke-miterlimit" => number(value),
+        "transform" => value.split_terminator(')').all(|step| {
+            step.split_once('(').is_some_and(|(kind, args)| {
+                matches!(
+                    kind.trim_matches([',', ' ', '\t', '\n']),
+                    "matrix" | "translate" | "scale" | "rotate" | "skewX" | "skewY"
+                ) && args.split([',', ' ']).filter(|s| !s.is_empty()).all(number)
+            })
+        }),
+        "viewBox" | "points" | "d" => value.bytes().all(|b| {
+            b.is_ascii_digit()
+                || b.is_ascii_whitespace()
+                || b"+-.,eE".contains(&b)
+                || (name == "d" && b"MmLlHhVvCcSsQqTtAaZz".contains(&b))
+        }),
+        _ => false,
+    }
+}
+
+pub(crate) fn validate_page(svg: &[u8], page: Page) -> Result<(u16, usize), &'static str> {
+    const INVALID: &str = "rendered drawing is invalid";
+    const SVG_NS: &str = "http://www.w3.org/2000/svg";
+    let text = std::str::from_utf8(svg).map_err(|_| INVALID)?;
+    if text.contains("<!") || text.contains("<?") || text.contains('&') {
+        return Err(INVALID);
+    }
+    let document = roxmltree::Document::parse_with_options(
+        text,
+        roxmltree::ParsingOptions {
+            nodes_limit: 50_000,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| INVALID)?;
+    let root = document.root_element();
+    let (height, png_limit): (u16, usize) = match page {
+        Page::Drawing => (900, MAX_DRAWING_PNG_BYTES),
+        Page::Instructions(_) => (1600, MAX_INSTRUCTIONS_PNG_BYTES),
+    };
+    if !root.has_tag_name((SVG_NS, "svg"))
+        || root.attribute("width") != Some("1200")
+        || root.attribute("height") != Some(height.to_string().as_str())
+    {
+        return Err(INVALID);
+    }
+    for node in root.descendants() {
+        if node.is_text() && node.text().is_some_and(|s| s.trim().is_empty()) {
+            continue;
+        }
+        if node.ancestors().take(18).count() > 17
+            || node.tag_name().namespace() != Some(SVG_NS)
+            || node
+                .namespaces()
+                .any(|ns| ns.name().is_some() || ns.uri() != SVG_NS)
+            || (node != root
+                && !matches!(
+                    node.tag_name().name(),
+                    "g" | "path" | "rect" | "circle" | "line" | "polyline" | "polygon"
+                ))
+            || node.attributes().any(|attr| {
+                attr.namespace().is_some() || !drawing_attribute(attr.name(), attr.value())
+            })
+        {
+            return Err(INVALID);
+        }
+    }
+    Ok((height, png_limit))
+}
+
+fn rasterize_page(svg: &[u8], page: Page) -> Result<Bytes, &'static str> {
+    const INVALID: &str = "rendered drawing is invalid";
+    let (height, png_limit) = validate_page(svg, page)?;
+    let png = rasterize_svg(svg, 1200.0, f32::from(height)).map_err(|_| INVALID)?;
+    if png.len() > png_limit {
+        return Err(INVALID);
+    }
+    Ok(png)
+}
+
 fn rasterize_projection(svg: &[u8]) -> Result<Bytes, &'static str> {
+    let png = rasterize_svg(svg, 640.0, 480.0)?;
+    validate_projection_png(&png)?;
+    Ok(png)
+}
+
+fn rasterize_svg(svg: &[u8], width: f32, height: f32) -> Result<Bytes, &'static str> {
     let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default())
         .map_err(|_| "rendered projection is invalid")?;
     let expected_size =
-        resvg::tiny_skia::Size::from_wh(640.0, 480.0).ok_or("invalid projection dimensions")?;
+        resvg::tiny_skia::Size::from_wh(width, height).ok_or("invalid projection dimensions")?;
     if tree.size() != expected_size {
         return Err("rendered projection has invalid dimensions");
     }
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(PROJECTION_WIDTH, PROJECTION_HEIGHT)
+    let size = expected_size.to_int_size();
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size.width(), size.height())
         .ok_or("projection rasterization failed")?;
     pixmap.fill(resvg::tiny_skia::Color::WHITE);
     resvg::render(
@@ -987,7 +1135,6 @@ fn rasterize_projection(svg: &[u8]) -> Result<Bytes, &'static str> {
     let png = pixmap
         .encode_png()
         .map_err(|_| "projection encoding failed")?;
-    validate_projection_png(&png)?;
     Ok(Bytes::from(png))
 }
 
@@ -1178,21 +1325,25 @@ async fn read_bounded(
     let metadata = tokio::fs::metadata(path).await.map_err(|_| missing)?;
     let length = usize::try_from(metadata.len()).map_err(|_| match description {
         "rendered preview" => "rendered preview is too large",
+        "rendered drawing" => "rendered drawing is too large",
         _ => "rendered facts are too large",
     })?;
     if length == 0 || length > max_bytes {
         return Err(match description {
             "rendered preview" => "rendered preview has invalid size",
+            "rendered drawing" => "rendered drawing has invalid size",
             _ => "rendered facts have invalid size",
         });
     }
     let bytes = tokio::fs::read(path).await.map_err(|_| match description {
         "rendered preview" => "rendered preview is unavailable",
+        "rendered drawing" => "rendered drawing is unavailable",
         _ => "rendered facts are unavailable",
     })?;
     if bytes.is_empty() || bytes.len() > max_bytes {
         return Err(match description {
             "rendered preview" => "rendered preview has invalid size",
+            "rendered drawing" => "rendered drawing has invalid size",
             _ => "rendered facts have invalid size",
         });
     }
@@ -1475,6 +1626,10 @@ mod tests {
 
     fn rendered_output(glb: &'static [u8]) -> RenderedOutput {
         let summary = crate::model::ModelOutputSummaryRecord {
+            drawing: false,
+            instructions: false,
+            instruction_pages: None,
+            printable: None,
             output_id: "primary".to_owned(),
             role: crate::model::OutputRoleRecord::Assembly,
             primary: true,
@@ -1495,6 +1650,8 @@ mod tests {
             .canonical_bytes()
             .expect("manifest"),
             outputs: vec![RenderedModelOutput {
+                drawing: None,
+                instructions: Vec::new(),
                 summary,
                 glb: Bytes::from_static(glb),
                 preview: Bytes::from_static(b"<svg></svg>"),
@@ -1923,6 +2080,121 @@ mod tests {
             tokio::fs::write(&path, invalid).await.expect("write SVG");
             assert!(read_svg(&path, 1024).await.is_err());
         }
+    }
+
+    #[test]
+    fn drawing_requires_passive_geometry_and_fixed_page() {
+        for body in [
+            "<script/>",
+            "<foreignObject/>",
+            "<text/>",
+            "<image/>",
+            "<use/>",
+            "<path onload='alert(1)'/>",
+            "<path style='fill:red'/>",
+            "<path href='#id'/>",
+            "<rect fill='url(https://invalid)'/>",
+            "<g xmlns='urn:unknown'/>",
+            "<path stroke='u&#114;l(#id)'/>",
+            "<svg/>",
+            "<?xml-stylesheet href='external'?>",
+        ] {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='1200' height='900'>{body}</svg>"
+            );
+            assert!(
+                rasterize_page(svg.as_bytes(), Page::Drawing).is_err(),
+                "{body}"
+            );
+            let portrait = svg.replace("height='900'", "height='1600'");
+            assert!(
+                rasterize_page(portrait.as_bytes(), Page::Instructions(1)).is_err(),
+                "{body}"
+            );
+        }
+        assert!(
+            rasterize_page(
+                b"<svg xmlns='http://www.w3.org/2000/svg' width='1200' height='899'/>",
+                Page::Drawing
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_only_declared_drawing_and_instructions_and_rasterizes_pixels() {
+        let tmp = tempfile::tempdir().expect("directory");
+        let root = tmp.path().join("outputs/primary");
+        std::fs::create_dir_all(root.join("projections")).expect("directories");
+        let output = rendered_output(b"");
+        let mut manifest: OutputManifest = serde_json::from_slice(&output.manifest).unwrap();
+        let manifest_path = tmp.path().join("outputs.json");
+        std::fs::write(&manifest_path, &output.manifest).unwrap();
+        std::fs::write(root.join("model.glb"), glb_fixture(None)).unwrap();
+        std::fs::write(
+            root.join("facts.json"),
+            serde_json::to_vec(&manifest.outputs[0].facts).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("preview.svg"), "<svg/>").unwrap();
+        for projection in TechnicalProjection::ALL {
+            std::fs::write(
+                root.join(format!("projections/{}.svg", projection.as_str())),
+                "<svg width='640' height='480'/>",
+            )
+            .unwrap();
+        }
+        let drawing_path = root.join("drawing.svg");
+        let sheet_path = root.join("instructions.svg");
+        std::fs::write(&sheet_path, "ignored").unwrap();
+        std::fs::write(&drawing_path, "ignored").unwrap();
+        let visual = visual();
+        let bundle = read_rendered_bundle(tmp.path(), 1024, &visual)
+            .await
+            .unwrap();
+        assert!(bundle.outputs[0].drawing.is_none());
+        assert!(bundle.outputs[0].instructions.is_empty());
+        manifest.outputs[0].drawing = true;
+        manifest.outputs[0].instructions = true;
+        manifest.outputs[0].instruction_pages = Some(2);
+        std::fs::write(manifest_path, manifest.canonical_bytes().unwrap()).unwrap();
+        assert!(
+            read_rendered_bundle(tmp.path(), 1024, &visual)
+                .await
+                .is_err()
+        );
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='1200' height='900' viewBox='0 0 1200 900'><g transform='translate(1 1)' opacity='1'><rect width='100' height='50' fill='#112233' fill-opacity='1'/><path d='M0 0L10 0' stroke='#fff' stroke-width='1' stroke-opacity='.5' stroke-linecap='round' stroke-linejoin='round' stroke-dasharray='2 3'/></g></svg>";
+        std::fs::write(drawing_path, svg).unwrap();
+        assert!(rasterize_page(svg, Page::Instructions(1)).is_err());
+        let sheet = b"<svg xmlns='http://www.w3.org/2000/svg' width='1200' height='1600'><rect y='1500' width='100' height='50' fill='#446688'/></svg>";
+        std::fs::write(&sheet_path, sheet).unwrap();
+        assert!(validate_bundle_size(tmp.path(), &manifest).await.is_err());
+        let second_path = root.join("instructions-2.svg");
+        let second = b"<svg xmlns='http://www.w3.org/2000/svg' width='1200' height='1600'/>";
+        std::fs::write(&second_path, second).unwrap();
+        let bundle = read_rendered_bundle(tmp.path(), 1024, &visual)
+            .await
+            .unwrap();
+        let (stored, png) = bundle.outputs[0].drawing.as_ref().unwrap();
+        assert_eq!(stored.as_ref(), svg);
+        let pixmap = resvg::tiny_skia::Pixmap::decode_png(png).unwrap();
+        assert_eq!((pixmap.width(), pixmap.height()), (1200, 900));
+        assert_eq!(pixmap.pixel(10, 10).unwrap().red(), 0x11);
+        let [(stored, png), (last, _)] = bundle.outputs[0].instructions.as_slice() else {
+            panic!("expected two instruction pages");
+        };
+        assert_eq!(last.as_ref(), second);
+        assert_eq!(stored.as_ref(), sheet);
+        let pixmap = resvg::tiny_skia::Pixmap::decode_png(png).unwrap();
+        assert_eq!((pixmap.width(), pixmap.height()), (1200, 1600));
+        assert_eq!(pixmap.pixel(10, 1510).unwrap().red(), 0x44);
+        std::fs::File::create(&second_path)
+            .unwrap()
+            .set_len(MAX_BUNDLE_BYTES)
+            .unwrap();
+        assert!(validate_bundle_size(tmp.path(), &manifest).await.is_err());
+        manifest.outputs[0].instruction_pages = None;
+        validate_bundle_size(tmp.path(), &manifest).await.unwrap();
     }
 
     #[test]

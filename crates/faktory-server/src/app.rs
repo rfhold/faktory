@@ -378,7 +378,9 @@ fn build_disabled_router(
         .layer(tonic_web::GrpcWebLayer::new())
         .service(grpc_routes.routes());
     let stl = StlCoordinator::new(repository.clone(), config.render.clone(), &renders);
-    let mcp = FaktoryMcp::new(repository.clone(), renders)?.router();
+    let mcp = FaktoryMcp::new(repository.clone(), renders, &config.public_base_url)?;
+    let prints = mcp.print_router(stl.clone());
+    let mcp = mcp.router();
     let state = AppState {
         stl,
         repository,
@@ -386,6 +388,7 @@ fn build_disabled_router(
     };
     let artifact_routes = artifact_router(state.clone());
     let router = base_router(state)
+        .merge(prints)
         .merge(artifact_routes)
         .merge(runtime_config_router(config))
         .merge(mcp);
@@ -435,7 +438,9 @@ fn build_production_router(
         AuthConfig::Disabled => unreachable!("production router mode"),
     };
     let stl = StlCoordinator::new(repository.clone(), config.render.clone(), &renders);
-    let mcp = FaktoryMcp::new(repository.clone(), renders)?.hosted_router(
+    let mcp = FaktoryMcp::new(repository.clone(), renders, &config.public_base_url)?;
+    let prints = mcp.print_router(stl.clone());
+    let mcp = mcp.hosted_router(
         production_config.mcp_resource(),
         production_config.oauth_issuer(),
         production.oauth.clone(),
@@ -447,6 +452,7 @@ fn build_production_router(
     };
     let artifact_routes = artifact_router(state.clone()).layer(browser_auth.clone());
     let router = base_router(state)
+        .merge(prints)
         .merge(artifact_routes)
         .merge(runtime_config_router(config).layer(browser_auth.clone()))
         .merge(access_auth_router(production.browser.clone()))
@@ -584,7 +590,9 @@ fn artifact_router(state: AppState) -> Router {
 fn with_http_telemetry(router: Router) -> Router {
     let metrics = HttpMetrics::new();
     router
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(
+            |request: &Request<Body>| tracing::debug_span!("request", method = %request.method()),
+        ))
         .layer(middleware::from_fn(move |request, next| {
             instrument_request(request, next, metrics.clone())
         }))
@@ -1104,6 +1112,10 @@ mod tests {
 
     fn rendered(glb: &'static [u8]) -> crate::model::RenderedOutput {
         let summary = crate::model::ModelOutputSummaryRecord {
+            drawing: false,
+            instructions: false,
+            instruction_pages: None,
+            printable: None,
             output_id: "primary".to_owned(),
             role: crate::model::OutputRoleRecord::Assembly,
             primary: true,
@@ -1124,6 +1136,8 @@ mod tests {
             .canonical_bytes()
             .expect("manifest"),
             outputs: vec![crate::model::RenderedModelOutput {
+                drawing: None,
+                instructions: Vec::new(),
                 summary,
                 glb: bytes::Bytes::from_static(glb),
                 preview: bytes::Bytes::from_static(b"<svg></svg>"),
@@ -2212,6 +2226,10 @@ mod tests {
             .expect("first source");
         let mut output = rendered(b"glTF-artifact");
         let secondary_summary = crate::model::ModelOutputSummaryRecord {
+            drawing: false,
+            instructions: false,
+            instruction_pages: None,
+            printable: None,
             output_id: "fastener".to_owned(),
             role: crate::model::OutputRoleRecord::Part,
             primary: false,
@@ -2220,6 +2238,8 @@ mod tests {
         output.outputs.insert(
             0,
             crate::model::RenderedModelOutput {
+                drawing: None,
+                instructions: Vec::new(),
                 summary: secondary_summary.clone(),
                 glb: bytes::Bytes::from_static(b"secondary-glTF"),
                 preview: bytes::Bytes::from_static(b"<svg id=\"fastener\"></svg>"),

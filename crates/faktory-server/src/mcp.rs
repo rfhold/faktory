@@ -40,11 +40,16 @@ pub struct FaktoryMcp {
     repository: Repository,
     renders: RenderQueue,
     visual: VisualCoordinator,
+    prints: crate::print::PrintLinks,
     catalog: Arc<mcp::skills::SkillCatalog>,
 }
 
 impl FaktoryMcp {
-    pub fn new(repository: Repository, renders: RenderQueue) -> Result<Self, String> {
+    pub fn new(
+        repository: Repository,
+        renders: RenderQueue,
+        public_base_url: &str,
+    ) -> Result<Self, String> {
         let catalog =
             skills::catalog().map_err(|_| "invalid embedded MCP skill catalog".to_owned())?;
         let visual = renders.visual();
@@ -52,8 +57,13 @@ impl FaktoryMcp {
             repository,
             renders,
             visual,
+            prints: crate::print::PrintLinks::new(public_base_url)?,
             catalog: Arc::new(catalog),
         })
+    }
+
+    pub(crate) fn print_router(&self, stl: crate::render::StlCoordinator) -> axum::Router {
+        self.prints.router(self.repository.clone(), stl)
     }
 
     pub fn router(self) -> axum::Router {
@@ -1064,6 +1074,10 @@ mod tests {
 
     pub(super) fn rendered_output(image: Bytes) -> RenderedOutput {
         let summary = ModelOutputSummaryRecord {
+            drawing: false,
+            instructions: false,
+            instruction_pages: None,
+            printable: None,
             output_id: "primary".to_owned(),
             role: OutputRoleRecord::Assembly,
             primary: true,
@@ -1084,6 +1098,8 @@ mod tests {
             .canonical_bytes()
             .expect("manifest"),
             outputs: vec![RenderedModelOutput {
+                drawing: None,
+                instructions: Vec::new(),
                 summary,
                 glb: Bytes::from_static(b"glb"),
                 preview: Bytes::from_static(b"<svg></svg>"),
@@ -1809,7 +1825,13 @@ mod tests {
             .expect("create model");
         let mut rendered = rendered_output(valid_projection_png());
         let secondary = RenderedModelOutput {
+            drawing: None,
+            instructions: Vec::new(),
             summary: ModelOutputSummaryRecord {
+                drawing: false,
+                instructions: false,
+                instruction_pages: None,
+                printable: None,
                 output_id: "secondary".to_owned(),
                 role: OutputRoleRecord::Part,
                 primary: false,
@@ -2512,7 +2534,7 @@ mod tests {
             },
         )
         .unwrap();
-        let server = FaktoryMcp::new(repository.clone(), queue).unwrap();
+        let server = FaktoryMcp::new(repository.clone(), queue, "https://example.org").unwrap();
         let input = |text: &str| {
             serde_json::from_value::<uniform::TextEditInput>(json!({
             "uri":"faktory://models/part/files/source.py", "expected_revision":created.desired_source_revision,
@@ -2558,7 +2580,7 @@ mod tests {
             },
         )
         .unwrap();
-        let server = FaktoryMcp::new(repository.clone(), queue).unwrap();
+        let server = FaktoryMcp::new(repository.clone(), queue, "https://example.org").unwrap();
         let input: uniform::TextEditInput = serde_json::from_value(json!({
             "uri":"faktory://models/part/files/source.py", "expected_revision":created.desired_source_revision,
             "edits":[{"operation":"replace","old_text":"alpha","new_text":"beta"},

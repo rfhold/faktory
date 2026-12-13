@@ -13,6 +13,12 @@ models/{model_id}/revisions/{project_sha256}/outputs.json
 models/{model_id}/revisions/{project_sha256}/outputs/{output_id}/model.glb
 models/{model_id}/revisions/{project_sha256}/outputs/{output_id}/exports/stl-v1/model.stl
 models/{model_id}/revisions/{project_sha256}/outputs/{output_id}/preview.svg
+models/{model_id}/revisions/{project_sha256}/outputs/{output_id}/drawing.svg
+models/{model_id}/revisions/{project_sha256}/outputs/{output_id}/drawing.png
+models/{model_id}/revisions/{project_sha256}/outputs/{primary_output_id}/instructions.svg
+models/{model_id}/revisions/{project_sha256}/outputs/{primary_output_id}/instructions.png
+models/{model_id}/revisions/{project_sha256}/outputs/{primary_output_id}/instructions-{page_2_to_8}.svg
+models/{model_id}/revisions/{project_sha256}/outputs/{primary_output_id}/instructions-{page_2_to_8}.png
 models/{model_id}/revisions/{project_sha256}/outputs/{output_id}/projections/{projection}.png
 models/{model_id}/revisions/{project_sha256}/outputs/{primary_output_id}/renders/three-v2/canonical/{projection}.png
 models/{model_id}/revisions/{project_sha256}/outputs/{primary_output_id}/renders/three-v2/views/{view_id}/{etag}.png
@@ -28,6 +34,13 @@ system/migrations/{migration_id}.json
 Each new successful revision owns `outputs.json` and one complete output directory per declared output. Every output directory contains one GLB, one preview, and seven technical PNGs. Each GLB has a 64 MiB cap. Only the primary directory contains seven canonical shaded PNGs and named-view cache entries. `projection` accepts only `isometric`, `front`, `back`, `left`, `right`, `top`, and `bottom`; arbitrary object-key input is forbidden. Recipe-versioned paths invalidate caches when visual semantics change. Named-view keys bind the project revision, primary output ID, view ID, etag, and recipe.
 
 The `exports/stl-v1/model.stl` object is optional and immutable. Its key binds model, project revision, output, and STL recipe; it is not part of the required bundle or the atomic success advance. A browser request first checks that the revision and output remain current-successful. A cache hit bypasses execution capacity. On a cache miss, the server materializes that exact project and dependency closure, runs the separate Python `export-stl` command, validates its binary STL, and writes it with immutable-write conflict protection. Concurrent requests for one key share in-process export work. STL has separate bounded admission outside the normal render queue, but a miss acquires every shared render execution slot before export; STL exports and normal renderer jobs do not execute together. Materialization and subprocess execution each use the configured render timeout; the whole request has a three-times-render-timeout bound. The server rechecks current-successful identity before the write and before return. A revision change prevents delivery; an obsolete cache object can remain unreachable. Invalid geometry, timeout, capacity, worker, and storage failures do not alter render state or the last-good bundle.
+
+Each output summary can declare a `printable` boolean. An absent flag has the same effect as `false`.
+The server preserves the original field presence for canonical manifest checks.
+[Print links](protocol.md#print-links) reuse the STL cache and export queue.
+The server admits two concurrent print requests per process and limits each request to five minutes.
+A ZIP contains up to 64 printable STLs in manifest order, with a 128 MiB aggregate STL limit.
+The server builds the complete archive in memory and stores no ZIP object.
 
 Migration `0002-model-dependency-cutover` removes all prior revisions and fixed-key artifacts. Post-cutover revisions always use the multipart layout. The repository exposes no compatibility aliases for deleted storage.
 
@@ -62,8 +75,8 @@ Invalid companion content leaves successful geometry and its atomic advancement 
 3. Preserve the complete current-successful design bundle while the replacement renders.
 4. Normalize `result` and validate 1 through 64 unique outputs, their roles, declaration order, and exactly one primary selection.
 5. For every output, compute facts and source-coordinate dimensions before glTF export. Preserve the current component-sum volume semantics.
-6. For every output, produce and validate one temporary GLB, one preview SVG, and seven technical SVGs. Enforce the per-file and aggregate worker-bundle capacity contract in [`design-bundles.md`](design-bundles.md) before publishing or consuming the complete worker output.
-7. Rasterize every technical SVG onto an opaque white background inside the bounded Rust render worker with minimal-feature `resvg` 0.45.1. Each PNG must be 640x480 and at most 512 KiB.
+6. For every output, produce and validate one temporary GLB, one preview SVG, and seven technical SVGs. When the output declares a drawing, validate its additional `drawing.svg` and rasterize it to `drawing.png` with `resvg`. Both files are required for that output. Enforce the per-file and aggregate worker-bundle capacity contract in [`design-bundles.md`](design-bundles.md) before publishing or consuming the complete worker output.
+7. Rasterize every technical SVG onto an opaque white background inside the bounded Rust render worker with minimal-feature `resvg` 0.45.1. Each technical projection PNG must be 640x480 and at most 512 KiB. Validate each passive instruction SVG and rasterize its PNG. Both files for every sheet belong to the primary output and must exist before the revision can advance. MCP generates the combined PDF on demand from these SVGs. It revalidates each page and limits concurrent conversions to two per server process. PDF generation requires no stored PDF or model rerender.
 8. Send only the primary GLB to the isolated visual renderer. It returns all seven canonical shaded PNGs for recipe `three-v2`.
 9. Construct and validate the immutable `outputs.json` manifest. Store it and every required output artifact only after the complete bundle passes validation.
 10. After every immutable write succeeds, atomically advance the current successful revision and its output summaries. Replace the primary facts alias, clear the safe error, and set `READY`.

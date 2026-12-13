@@ -35,6 +35,81 @@ Canonical UTF-8 normalization removes one leading BOM, normalizes LF, and preser
 
 Generated AGENTS.md is limited to 1048576 bytes, and the complete final canonical bundle to 16777216 bytes. Caller-owned empty files are valid except for the entrypoint. Paths and exact file identity are case-sensitive and are validated, not rewritten; no symlink, directory, or device entries are supported.
 
+## Dimensioned Drawings
+
+Use the same millimetre values for geometry and measurement points. This right elevation looks along negative X, with Y across the page and Z up.
+
+```python
+import cadquery as cq
+from faktory_design.v1 import Design, Drawing, Linear, Output, Overall
+
+inch = 25.4
+w, h = 4.5 * inch, 8 * inch
+leg = (cq.Workplane("XY").box(1.5 * inch, 12 * inch, 16 * inch)
+       .faces(">X").workplane().rect(w, h).cutThruAll())
+detail = Drawing("right", [
+    Overall("y"), Overall("z"),
+    Linear((0, -w/2, 0), (0, w/2, 0)),
+    Linear((0, 0, -h/2), (0, 0, h/2)),
+], units="in")
+result = Design((Output("leg", "part", leg, primary=True, drawing=detail),))
+```
+
+Choose `front`, `back`, `left`, `right`, `top`, or `bottom`. Supply up to twelve dimensions, at most six per visible axis. Use `Overall` for the projected part extents. For `Linear`, vary one visible axis between endpoints within the projected bounds. Choose `units="mm"` or `units="in"` for labels. Faktory places the dimensions and renders the drawing.
+
+Read the model resource after rendering. Check that the current successful revision matches your edit. Follow the output's `image/png` link in `drawing_outputs` and check the projection, sizes, and label spacing. Use the `image/svg+xml` link for the vector original. For a published version, read its `/releases/{version}/outputs` index instead.
+
+## Annotated Views and Print Sets
+
+Use `iso` for an isometric view without dimensions. Principal views accept both dimensions and annotations. Supply at least one dimension or annotation. Use up to twelve annotations per drawing.
+
+```python
+import cadquery as cq
+from faktory_design.v1 import Arrow, Design, Drawing, Label, Lens, Output, Sheet
+
+plate = cq.Workplane().box(40, 20, 4)
+lift = 30
+exploded = plate.union(plate.translate((0, 0, lift)))
+view = Drawing("iso", [], annotations=[
+    Lens("Upper plate", anchor=(20, -10, lift + 2), zoom=4),
+    Label("Base", anchor=(-20, -10, 2)),
+    Arrow(start=(0, 0, lift - 2), end=(0, 0, 2)),
+])
+result = Design([
+    Output("exploded", "assembly", exploded, primary=True, drawing=view),
+    Output("plate", "part", plate, printable=True),
+], instructions=Sheet("Stack two plates", drawings=[("exploded", "Fit")]))
+```
+
+Choose visible points on the placed geometry in millimetres. The renderer omits hidden edges but always displays annotations. Keep each label short enough for two lines. Check each arrow direction in the PNG. An arrow needs at least eight pixels of projected length.
+
+Use up to two `Lens` annotations to enlarge small features. Pick an anchor on a visible edge and an integer `zoom` from 2 to 16 (default 4). The ring marks the magnified area. Reduce zoom if the detail misses the feature. Leave space in the side columns for the enlarged circles and their captions.
+
+Set `printable=True` on each output that belongs in the print set. The default is `False`. Omit the flag on exploded views and reference geometry.
+
+## Instruction Sheets
+
+Attach a `Sheet` to the design. Reference one or two distinct outputs that already declare drawings. Use the model parameters for cut sizes and offsets. The optional table accepts 2–6 columns and 2–8 rows, including the header. Use at most six numbered steps. Keep text short: the renderer rejects unsupported glyphs and content that overflows one page.
+
+```python
+from faktory_design.v1 import Sheet
+
+sheet = Sheet(
+    title="Shelf bench",
+    description="All dimensions in inches. Use the same stock for all four boards.",
+    drawings=[("left-leg", "Leg detail"), ("assembly", "Front elevation")],
+    table=[("Part", "Qty", "Size"), ("Top", "1", "48 x 12"),
+           ("Leg", "2", "12 x 16"), ("Shelf", "1", "36 x 4.5")],
+    steps=[("Cut", "Cut a centered opening through each leg."),
+           ("Fit", "Rest the shelf on both sills. Check that the ends sit flush."),
+           ("Fasten", "Drive screws through the top into both legs."),
+           ("Finish", "Fill the screw holes and sand flush.")],
+)
+result = Design(outputs, instructions=sheet)
+```
+
+For multiple pages use `Design(outputs, instructions=[parts_sheet, assembly_sheet])`. Supply one to eight sheets in reading order. Each page starts its own numbered steps. Check the successful revision. Read `instruction_outputs` from the model or the exact release output index. Group links by `page` and inspect each PNG. Check the labels, table values and step order against the model. Each SVG link returns one complete vector page.
+
 ## Companion Author Guidance
 
 Companions serve general CAD projects, not only woodworking.

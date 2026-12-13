@@ -161,10 +161,33 @@ pub struct ModelOutputSummaryRecord {
     pub output_id: String,
     pub role: OutputRoleRecord,
     pub primary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printable: Option<bool>,
     pub facts: GeometryFactsRecord,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drawing: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instructions: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction_pages: Option<u8>,
 }
 
 impl ModelOutputSummaryRecord {
+    pub(crate) fn instruction_count(&self) -> u8 {
+        if self.instructions {
+            self.instruction_pages.unwrap_or(1)
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn pages(&self) -> impl Iterator<Item = Page> {
+        self.drawing
+            .then_some(Page::Drawing)
+            .into_iter()
+            .chain((1..=self.instruction_count()).map(Page::Instructions))
+    }
+
     fn to_proto(&self) -> ModelOutputSummary {
         ModelOutputSummary {
             output_id: self.output_id.clone(),
@@ -197,6 +220,8 @@ pub struct RenderedModelOutput {
     pub summary: ModelOutputSummaryRecord,
     pub glb: Bytes,
     pub preview: Bytes,
+    pub drawing: Option<(Bytes, Bytes)>,
+    pub instructions: Vec<(Bytes, Bytes)>,
     pub projections: TechnicalProjectionImages,
     pub shaded: Option<ShadedProjectionImages>,
 }
@@ -671,6 +696,16 @@ impl Repository {
         .await?;
         for rendered in &output.outputs {
             let output_id = &rendered.summary.output_id;
+            let files = rendered.drawing.iter().chain(&rendered.instructions);
+            for (page, (svg, png)) in rendered.summary.pages().zip(files) {
+                for (is_png, bytes) in [(false, svg), (true, png)] {
+                    self.put_immutable(
+                        &page.key(model_id, revision, output_id, is_png),
+                        bytes.clone(),
+                    )
+                    .await?;
+                }
+            }
             self.put_immutable(
                 &output_geometry_key(model_id, revision, output_id),
                 rendered.glb.clone(),
@@ -791,6 +826,169 @@ impl Repository {
         Ok(self.store.get(&key).await?.bytes)
     }
 
+    pub(crate) async fn release_outputs(
+        &self,
+        model_id: &str,
+        version: &semver::Version,
+    ) -> Result<(String, Vec<ModelOutputSummaryRecord>), RepositoryError> {
+        let revision = self
+            .get_model_release(model_id, version)
+            .await?
+            .project_revision;
+        let manifest = self.load_output_manifest(model_id, &revision).await?;
+        Ok((revision, manifest.outputs))
+    }
+
+    pub(crate) async fn release_geometry_output(
+        &self,
+        model_id: &str,
+        version: &semver::Version,
+        output_id: &str,
+    ) -> Result<Bytes, RepositoryError> {
+        let (revision, outputs) = self.release_outputs(model_id, version).await?;
+        if !outputs.iter().any(|output| output.output_id == output_id) {
+            return Err(RepositoryError::NotFound);
+        }
+        let key = output_geometry_key(model_id, &revision, output_id);
+        Ok(self.store.get(&key).await?.bytes)
+    }
+
+    pub(crate) async fn drawing_output(
+        &self,
+        model_id: &str,
+        revision: &str,
+        output_id: &str,
+        png: bool,
+    ) -> Result<Bytes, RepositoryError> {
+        self.page_output(model_id, revision, output_id, (Page::Drawing, png))
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn instructions_output(
+        &self,
+        model_id: &str,
+        revision: &str,
+        output_id: &str,
+        page: u8,
+        png: bool,
+    ) -> Result<Bytes, RepositoryError> {
+        self.page_output(
+            model_id,
+            revision,
+            output_id,
+            (Page::Instructions(page), png),
+        )
+        .await
+    }
+
+    pub(crate) async fn instruction_pdf(
+        &self,
+        id: &str,
+        scope: &str,
+        key: &str,
+        output_id: &str,
+    ) -> Result<Bytes, RepositoryError> {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let (revision, outputs) = match scope {
+            "revisions" => (
+                key.to_owned(),
+                self.current_model(id, key).await?.effective_outputs(),
+            ),
+            "releases" => {
+                let version = semver::Version::parse(key).map_err(|_| RepositoryError::Invalid)?;
+                self.release_outputs(id, &version).await?
+            }
+            _ => return Err(RepositoryError::Invalid),
+        };
+        let count = outputs
+            .iter()
+            .find(|o| o.output_id == output_id && o.primary && o.instructions)
+            .ok_or(RepositoryError::NotFound)?
+            .instruction_count();
+        let permit = SLOTS
+            .acquire()
+            .await
+            .map_err(|_| RepositoryError::Unavailable)?;
+        let mut pages = Vec::new();
+        for n in 1..=count {
+            let key = Page::Instructions(n).key(id, &revision, output_id, false);
+            let svg = self.store.get(&key).await?.bytes;
+            if svg.len() > crate::render::MAX_INSTRUCTIONS_SVG_BYTES {
+                return Err(RepositoryError::Corrupt);
+            }
+            pages.push(svg);
+        }
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::pdf::instructions(&pages).map_err(|_| RepositoryError::Corrupt)
+        })
+        .await
+        .map_err(|_| RepositoryError::Unavailable)?
+    }
+
+    async fn page_output(
+        &self,
+        model_id: &str,
+        revision: &str,
+        output_id: &str,
+        (page, png): (Page, bool),
+    ) -> Result<Bytes, RepositoryError> {
+        let model = self.current_model(model_id, revision).await?;
+        if !page.declared(&resolve_output(&model, output_id)?) {
+            return Err(RepositoryError::NotFound);
+        }
+        let key = page.key(model_id, revision, output_id, png);
+        Ok(self.store.get(&key).await?.bytes)
+    }
+
+    pub(crate) async fn release_drawing_output(
+        &self,
+        model_id: &str,
+        version: &semver::Version,
+        output_id: &str,
+        png: bool,
+    ) -> Result<Bytes, RepositoryError> {
+        self.release_page_output(model_id, version, output_id, (Page::Drawing, png))
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn release_instructions_output(
+        &self,
+        model_id: &str,
+        version: &semver::Version,
+        output_id: &str,
+        page: u8,
+        png: bool,
+    ) -> Result<Bytes, RepositoryError> {
+        self.release_page_output(
+            model_id,
+            version,
+            output_id,
+            (Page::Instructions(page), png),
+        )
+        .await
+    }
+
+    async fn release_page_output(
+        &self,
+        model_id: &str,
+        version: &semver::Version,
+        output_id: &str,
+        (page, png): (Page, bool),
+    ) -> Result<Bytes, RepositoryError> {
+        let (revision, outputs) = self.release_outputs(model_id, version).await?;
+        if !outputs
+            .iter()
+            .any(|output| output.output_id == output_id && page.declared(output))
+        {
+            return Err(RepositoryError::NotFound);
+        }
+        let key = page.key(model_id, &revision, output_id, png);
+        Ok(self.store.get(&key).await?.bytes)
+    }
+
     pub async fn cached_stl(
         &self,
         model_id: &str,
@@ -881,7 +1079,7 @@ impl Repository {
         Ok(self.store.get(&key).await?.bytes)
     }
 
-    async fn current_model(
+    pub(crate) async fn current_model(
         &self,
         model_id: &str,
         revision: &str,
@@ -1043,19 +1241,10 @@ impl Repository {
 
     async fn validate_multipart_graph(&self, model: &ModelRecord) -> Result<(), RepositoryError> {
         let revision = &model.current_successful_source_revision;
-        let stored = self
-            .store
-            .get(&outputs_manifest_key(&model.id, revision))
-            .await?;
-        let manifest: OutputManifest =
-            serde_json::from_slice(&stored.bytes).map_err(|_| RepositoryError::Corrupt)?;
-        if manifest.format != OutputManifest::FORMAT
-            || manifest.outputs != model.current_successful_outputs
-            || manifest.canonical_bytes()? != stored.bytes
-        {
+        let manifest = self.load_output_manifest(&model.id, revision).await?;
+        if manifest.outputs != model.current_successful_outputs {
             return Err(RepositoryError::Corrupt);
         }
-        validate_output_summaries(&manifest.outputs)?;
         for output in &manifest.outputs {
             let output_id = &output.output_id;
             self.store
@@ -1064,6 +1253,13 @@ impl Repository {
             self.store
                 .get(&output_preview_key(&model.id, revision, output_id))
                 .await?;
+            for page in output.pages() {
+                for png in [false, true] {
+                    self.store
+                        .get(&page.key(&model.id, revision, output_id, png))
+                        .await?;
+                }
+            }
             for projection in TechnicalProjection::ALL {
                 self.store
                     .get(&output_projection_key(
@@ -1080,6 +1276,25 @@ impl Repository {
             }
         }
         Ok(())
+    }
+
+    async fn load_output_manifest(
+        &self,
+        model_id: &str,
+        revision: &str,
+    ) -> Result<OutputManifest, RepositoryError> {
+        let stored = self
+            .store
+            .get(&outputs_manifest_key(model_id, revision))
+            .await?;
+        let manifest: OutputManifest =
+            serde_json::from_slice(&stored.bytes).map_err(|_| RepositoryError::Corrupt)?;
+        if manifest.format != OutputManifest::FORMAT || manifest.canonical_bytes()? != stored.bytes
+        {
+            return Err(RepositoryError::Corrupt);
+        }
+        validate_output_summaries(&manifest.outputs)?;
+        Ok(manifest)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1240,7 +1455,12 @@ pub(crate) fn validate_output_summaries(
     for output in outputs {
         validate_model_id(&output.output_id).map_err(|_| RepositoryError::Corrupt)?;
         validate_geometry_facts(output.facts)?;
-        if !ids.insert(&output.output_id) {
+        if (output.instructions && !output.primary)
+            || output
+                .instruction_pages
+                .is_some_and(|count| !output.instructions || !(2..=8).contains(&count))
+            || !ids.insert(&output.output_id)
+        {
             return Err(RepositoryError::Corrupt);
         }
     }
@@ -1260,7 +1480,10 @@ fn validate_rendered_output(
         .collect::<Vec<_>>();
     validate_output_summaries(&summaries)?;
     for output in &output.outputs {
-        if output.summary.primary != output.shaded.is_some() {
+        if output.summary.primary != output.shaded.is_some()
+            || output.summary.drawing != output.drawing.is_some()
+            || usize::from(output.summary.instruction_count()) != output.instructions.len()
+        {
             return Err(RepositoryError::Corrupt);
         }
     }
@@ -1530,6 +1753,32 @@ pub fn outputs_manifest_key(model_id: &str, revision: &str) -> String {
 pub fn output_geometry_key(model_id: &str, revision: &str, output_id: &str) -> String {
     format!("models/{model_id}/revisions/{revision}/outputs/{output_id}/model.glb")
 }
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Page {
+    Drawing,
+    Instructions(u8),
+}
+
+impl Page {
+    fn declared(self, output: &ModelOutputSummaryRecord) -> bool {
+        output.pages().any(|page| page == self)
+    }
+
+    pub(crate) fn filename(self, png: bool) -> String {
+        let extension = if png { "png" } else { "svg" };
+        match self {
+            Self::Drawing => format!("drawing.{extension}"),
+            Self::Instructions(1) => format!("instructions.{extension}"),
+            Self::Instructions(page) => format!("instructions-{page}.{extension}"),
+        }
+    }
+
+    fn key(self, model_id: &str, revision: &str, output_id: &str, png: bool) -> String {
+        let file = self.filename(png);
+        format!("models/{model_id}/revisions/{revision}/outputs/{output_id}/{file}")
+    }
+}
 #[must_use]
 pub fn output_stl_key(model_id: &str, revision: &str, output_id: &str) -> String {
     format!("models/{model_id}/revisions/{revision}/outputs/{output_id}/exports/stl-v1/model.stl")
@@ -1706,6 +1955,10 @@ mod tests {
 
     fn rendered(glb: &'static [u8]) -> RenderedOutput {
         let summary = ModelOutputSummaryRecord {
+            drawing: false,
+            instructions: false,
+            instruction_pages: None,
+            printable: None,
             output_id: "primary".to_owned(),
             role: OutputRoleRecord::Assembly,
             primary: true,
@@ -1727,6 +1980,8 @@ mod tests {
         RenderedOutput {
             manifest,
             outputs: vec![RenderedModelOutput {
+                drawing: None,
+                instructions: Vec::new(),
                 summary,
                 glb: Bytes::from_static(glb),
                 preview: Bytes::from_static(b"<svg></svg>"),
@@ -1742,7 +1997,13 @@ mod tests {
         let mut primary = rendered(b"assembly").outputs.remove(0);
         primary.summary.output_id = "assembly".to_owned();
         let secondary = RenderedModelOutput {
+            drawing: None,
+            instructions: Vec::new(),
             summary: ModelOutputSummaryRecord {
+                drawing: false,
+                instructions: false,
+                instruction_pages: None,
+                printable: None,
                 output_id: "fastener".to_owned(),
                 role: OutputRoleRecord::Part,
                 primary: false,
@@ -2431,6 +2692,256 @@ mod tests {
         );
     }
 
+    #[test]
+    fn instructions_are_primary_only() {
+        let mut manifest: OutputManifest =
+            serde_json::from_slice(&multipart_rendered().manifest).unwrap();
+        manifest.outputs[0].instructions = true;
+        assert_eq!(
+            validate_output_summaries(&manifest.outputs),
+            Err(RepositoryError::Corrupt)
+        );
+    }
+
+    #[test]
+    fn instruction_counts_are_canonical_and_bounded() {
+        let mut manifest: OutputManifest = serde_json::from_slice(&rendered(b"").manifest).unwrap();
+        manifest.outputs[0].instruction_pages = Some(2);
+        assert_eq!(
+            validate_output_summaries(&manifest.outputs),
+            Err(RepositoryError::Corrupt)
+        );
+        manifest.outputs[0].instructions = true;
+        manifest.outputs[0].instruction_pages = None;
+        let legacy = manifest.canonical_bytes().unwrap();
+        assert!(legacy.ends_with(b"\"instructions\":true}]}\n"));
+        assert_eq!(manifest.outputs[0].instruction_count(), 1);
+        for count in [0, 1, 9, 255] {
+            manifest.outputs[0].instruction_pages = Some(count);
+            assert_eq!(
+                validate_output_summaries(&manifest.outputs),
+                Err(RepositoryError::Corrupt)
+            );
+        }
+        for count in 2..=8 {
+            manifest.outputs[0].instruction_pages = Some(count);
+            validate_output_summaries(&manifest.outputs).unwrap();
+            assert_eq!(manifest.outputs[0].pages().count(), usize::from(count));
+        }
+        assert!(
+            manifest
+                .canonical_bytes()
+                .unwrap()
+                .ends_with(b"\"instructions\":true,\"instruction_pages\":8}]}\n")
+        );
+    }
+
+    async fn render_publishable_drawing(repository: &Repository) -> String {
+        let model = repository
+            .create_project_from_files(
+                "part",
+                "Part",
+                vec![
+                    project::ProjectFile {
+                        path: "source.py".to_owned(),
+                        content: "first".to_owned(),
+                    },
+                    project::ProjectFile {
+                        path: "faktory_model/__init__.py".to_owned(),
+                        content: "VALUE = 1".to_owned(),
+                    },
+                ],
+                "source.py".to_owned(),
+                vec![],
+                "",
+            )
+            .await
+            .expect("create");
+        let revision = &model.desired_source_revision;
+        let mut output = multipart_rendered();
+        output.outputs[0].summary.drawing = true;
+        output.outputs[1].summary.instructions = true;
+        output.outputs[1].summary.instruction_pages = Some(2);
+        output.manifest = OutputManifest {
+            format: OutputManifest::FORMAT.to_owned(),
+            outputs: output
+                .outputs
+                .iter()
+                .map(|item| item.summary.clone())
+                .collect(),
+        }
+        .canonical_bytes()
+        .expect("manifest");
+        assert_eq!(
+            repository
+                .complete_render("part", revision, output.clone())
+                .await,
+            Err(RepositoryError::Corrupt)
+        );
+        let svg = Bytes::from_static(b"svg");
+        let png = Bytes::from_static(b"png");
+        output.outputs[0].drawing = Some((svg, png));
+        assert_eq!(
+            repository
+                .complete_render("part", revision, output.clone())
+                .await,
+            Err(RepositoryError::Corrupt)
+        );
+        output.outputs[1].instructions.push((
+            Bytes::from_static(b"sheet-svg"),
+            Bytes::from_static(b"sheet-png"),
+        ));
+        assert_eq!(
+            validate_rendered_output(&output),
+            Err(RepositoryError::Corrupt)
+        );
+        output.outputs[1].instructions.push((
+            Bytes::from_static(b"second-svg"),
+            Bytes::from_static(b"second-png"),
+        ));
+        repository
+            .complete_render("part", revision, output)
+            .await
+            .expect("complete");
+        model.desired_source_revision
+    }
+
+    #[tokio::test]
+    async fn readiness_requires_declared_drawing_and_instructions_files() {
+        for (id, filename) in [
+            ("fastener", "drawing.svg"),
+            ("fastener", "drawing.png"),
+            ("assembly", "instructions.svg"),
+            ("assembly", "instructions.png"),
+            ("assembly", "instructions-2.svg"),
+            ("assembly", "instructions-2.png"),
+        ] {
+            let repository = repository();
+            let revision = render_publishable_drawing(&repository).await;
+            repository.ready().await.expect("complete drawing");
+            let key = format!("models/part/revisions/{revision}/outputs/{id}/{filename}");
+            let stored = repository.store.get(&key).await.unwrap();
+            repository.store.delete(&key, &stored.etag).await.unwrap();
+            assert_eq!(repository.ready().await, Err(RepositoryError::NotFound));
+        }
+    }
+
+    #[tokio::test]
+    async fn drawings_and_instructions_require_declaration_on_requested_output() {
+        let repository = repository();
+        let revision = &render_publishable_drawing(&repository).await;
+        assert_eq!(
+            repository
+                .instructions_output("part", revision, "fastener", 1, true)
+                .await,
+            Err(RepositoryError::NotFound)
+        );
+        assert_eq!(
+            repository
+                .instructions_output("part", revision, "assembly", 1, false)
+                .await,
+            Ok(Bytes::from_static(b"sheet-svg"))
+        );
+        assert_eq!(
+            repository
+                .instructions_output("part", revision, "assembly", 2, false)
+                .await,
+            Ok(Bytes::from_static(b"second-svg"))
+        );
+        for page in [0, 3, 9] {
+            assert_eq!(
+                repository
+                    .instructions_output("part", revision, "assembly", page, true)
+                    .await,
+                Err(RepositoryError::NotFound)
+            );
+        }
+        let svg = Bytes::from_static(b"svg");
+        assert_eq!(
+            repository
+                .drawing_output("part", revision, "fastener", false)
+                .await,
+            Ok(svg)
+        );
+        assert_eq!(
+            repository
+                .drawing_output("part", revision, "assembly", true)
+                .await,
+            Err(RepositoryError::NotFound)
+        );
+    }
+
+    #[tokio::test]
+    async fn drawings_and_instructions_follow_current_success_and_exact_published_release() {
+        let repository = repository();
+        let revision = &render_publishable_drawing(&repository).await;
+        let png = Bytes::from_static(b"png");
+        let version = semver::Version::new(1, 0, 0);
+        repository
+            .publish_model_release("part", version.clone(), revision)
+            .await
+            .expect("publish");
+        let next = repository
+            .edit_model(
+                "part",
+                revision,
+                None,
+                Some(&[SourcePatch {
+                    old: "first".to_owned(),
+                    new: "second".to_owned(),
+                }]),
+            )
+            .await
+            .expect("edit")
+            .record;
+        assert_eq!(
+            repository
+                .drawing_output("part", revision, "fastener", true)
+                .await,
+            Ok(png.clone())
+        );
+        repository
+            .complete_render("part", &next.desired_source_revision, rendered(b"new"))
+            .await
+            .expect("advance");
+        assert_eq!(
+            repository
+                .instructions_output("part", revision, "assembly", 2, true)
+                .await,
+            Err(RepositoryError::NotFound)
+        );
+        assert_eq!(
+            repository
+                .release_instructions_output("part", &version, "assembly", 2, true)
+                .await,
+            Ok(Bytes::from_static(b"second-png"))
+        );
+        assert_eq!(
+            repository
+                .release_instructions_output("part", &version, "fastener", 1, true)
+                .await,
+            Err(RepositoryError::NotFound)
+        );
+        assert_eq!(
+            repository
+                .drawing_output("part", revision, "fastener", true)
+                .await,
+            Err(RepositoryError::NotFound)
+        );
+        assert_eq!(
+            repository
+                .release_drawing_output("part", &version, "fastener", true)
+                .await,
+            Ok(png)
+        );
+        assert_eq!(
+            repository
+                .release_drawing_output("part", &version, "assembly", false)
+                .await,
+            Err(RepositoryError::NotFound)
+        );
+    }
+
     #[tokio::test]
     async fn successful_replacement_advances_artifacts_and_facts_once() {
         let repository = repository();
@@ -2602,7 +3113,13 @@ mod tests {
             .map(|index| {
                 let primary = index == 63;
                 RenderedModelOutput {
+                    drawing: None,
+                    instructions: Vec::new(),
                     summary: ModelOutputSummaryRecord {
+                        drawing: false,
+                        instructions: false,
+                        instruction_pages: None,
+                        printable: None,
                         output_id: format!("output-{index}"),
                         role: match index % 3 {
                             0 => OutputRoleRecord::Assembly,

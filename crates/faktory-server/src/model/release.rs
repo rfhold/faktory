@@ -812,6 +812,10 @@ mod tests {
             .expect("PNG"),
         );
         let summary = ModelOutputSummaryRecord {
+            drawing: false,
+            instructions: false,
+            instruction_pages: None,
+            printable: None,
             output_id: "primary".to_owned(),
             role: OutputRoleRecord::Part,
             primary: true,
@@ -832,6 +836,8 @@ mod tests {
             .canonical_bytes()
             .expect("manifest"),
             outputs: vec![RenderedModelOutput {
+                drawing: None,
+                instructions: Vec::new(),
                 summary,
                 glb: Bytes::from_static(b"glb"),
                 preview: Bytes::from_static(b"<svg></svg>"),

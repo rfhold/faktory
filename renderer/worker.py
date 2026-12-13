@@ -27,8 +27,10 @@ from OCP.HLRAlgo import HLRAlgo_Projector
 from OCP.HLRBRep import HLRBRep_Algo, HLRBRep_HLRToShape
 from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
 from renderer import faktory_design as _design_package
+from renderer.drawing import render_figure, render_page
 from renderer.faktory_design import v1 as _design_v1
 from renderer.faktory_design.v1 import Design, Output
+from renderer.sheet import render_sheet
 
 sys.modules.setdefault("faktory_design", _design_package)
 sys.modules.setdefault("faktory_design.v1", _design_v1)
@@ -37,6 +39,7 @@ ERROR_PREFIX: Final = "renderer_error="
 MAX_GLB_BYTES: Final = 64 * 1024 * 1024
 MAX_STL_BYTES: Final = 64 * 1024 * 1024
 MAX_BUNDLE_BYTES: Final = 192 * 1024 * 1024
+MAX_INSTRUCTIONS_BYTES: Final = 8 * 1024 * 1024
 MAX_DEPENDENCY_MODELS: Final = 64
 MAX_DEPENDENCY_DEPTH: Final = 8
 MAX_PACKAGE_SOURCE_BYTES: Final = 64 * 1024 * 1024
@@ -53,11 +56,11 @@ PROJECTIONS: Final = (
 )
 
 
-def _get_svg(
+def _project(
     shape: cq.Shape,
     projection_direction: tuple[int, int, int],
     screen_right: tuple[int, int, int],
-) -> str:
+) -> tuple[list[str], cq.BoundBox]:
     # CadQuery 2.6.1's getSVG does not expose gp_Ax2's X direction. Keep this
     # bounded adapter aligned with its HLR and SVG helpers while fixing the roll.
     hlr = HLRBRep_Algo()
@@ -94,7 +97,10 @@ def _get_svg(
     bounding_box = cq_svg.Compound.makeCompound(
         hidden_shapes + visible_shapes
     ).BoundingBox()
+    return visible_paths, bounding_box
 
+
+def _get_svg(visible_paths: list[str], bounding_box: cq.BoundBox) -> str:
     width = 640.0
     height = 480.0
     margin_left = 32.0
@@ -502,6 +508,8 @@ def _execution_environment(
             ):
                 del sys.modules[name]
         sys.modules["__main__"] = main_module
+        sys.modules["faktory_design"] = _design_package
+        sys.modules["faktory_design.v1"] = _design_v1
         yield main_module.__dict__
     finally:
         os.chdir(original_cwd)
@@ -644,24 +652,33 @@ def _regular_file_within_limit(path: Path, max_bytes: int) -> bool | None:
     return None if size is None else size <= max_bytes
 
 
-def _expected_bundle_paths(output_root: Path, outputs: tuple[Output, ...]) -> Iterator[Path]:
+def _instruction_filename(page: int) -> str:
+    return "instructions.svg" if page == 1 else f"instructions-{page}.svg"
+
+
+def _expected_bundle_paths(output_root: Path, design: Design) -> Iterator[Path]:
     yield output_root / "outputs.json"
-    for output in outputs:
+    for output in design.outputs:
         artifact_root = output_root / "outputs" / output.output_id
         yield artifact_root / "model.glb"
         yield artifact_root / "preview.svg"
         yield artifact_root / "facts.json"
+        if output.drawing is not None:
+            yield artifact_root / "drawing.svg"
+        if output.primary:
+            for page in range(1, len(design.sheets) + 1):
+                yield artifact_root / _instruction_filename(page)
         for name, _, _ in PROJECTIONS:
             yield artifact_root / "projections" / f"{name}.svg"
 
 
 def _bundle_within_limit(
     output_root: Path,
-    outputs: tuple[Output, ...],
+    design: Design,
     max_bytes: int = MAX_BUNDLE_BYTES,
 ) -> bool:
     total = 0
-    for path in _expected_bundle_paths(output_root, outputs):
+    for path in _expected_bundle_paths(output_root, design):
         size = _regular_file_size(path)
         if size is None or size < 0 or size > max_bytes - total:
             return False
@@ -683,7 +700,7 @@ def _stabilize_assembly_names(assembly: cq.Assembly) -> None:
     visit(assembly, "result")
 
 
-def _normalize_result(result: object) -> tuple[str | None, tuple[Output, ...] | None]:
+def _normalize_result(result: object) -> tuple[str | None, Design | None]:
     if type(result) is Design:
         try:
             outputs = tuple(
@@ -692,28 +709,30 @@ def _normalize_result(result: object) -> tuple[str | None, tuple[Output, ...] | 
                     role=output.role,
                     geometry=output.geometry,
                     primary=output.primary,
+                    printable=output.printable,
+                    drawing=output.drawing,
                 )
                 for output in result.outputs
                 if type(output) is Output
             )
             if len(outputs) != len(result.outputs):
                 return "invalid_design", None
-            normalized = Design(outputs)
+            normalized = Design(outputs, instructions=result.instructions)
         except BaseException:
             return "invalid_design", None
-        return None, normalized.outputs
+        return None, normalized
     if isinstance(result, cq.Assembly):
         role = "assembly"
     elif isinstance(result, (cq.Workplane, cq.Shape)):
         role = "part"
     else:
         return "unsupported_result", None
-    return None, (Output("primary", role, result, primary=True),)
+    return None, Design([Output("primary", role, result, primary=True)])
 
 
 def _load_outputs(
     project_root: Path, source_path: Path, dependency_root: Path
-) -> tuple[str | None, tuple[Output, ...] | None]:
+) -> tuple[str | None, Design | None]:
     try:
         source = source_path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
@@ -784,12 +803,14 @@ def _stl_file_size_limit() -> Iterator[None]:
     import resource
 
     previous_limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    soft, hard = previous_limits
+    limit = MAX_STL_BYTES if soft == resource.RLIM_INFINITY else min(soft, MAX_STL_BYTES)
     previous_handler = signal.getsignal(signal.SIGXFSZ)
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
     try:
         resource.setrlimit(
             resource.RLIMIT_FSIZE,
-            (min(previous_limits[0], MAX_STL_BYTES), previous_limits[1]),
+            (limit, hard),
         )
         try:
             yield
@@ -818,10 +839,10 @@ def export_stl(
     assert dependency_root is not None
     assert output_file is not None
 
-    load_error, outputs = _load_outputs(project_root, source_path, dependency_root)
-    if load_error is not None or outputs is None:
+    load_error, design = _load_outputs(project_root, source_path, dependency_root)
+    if load_error is not None or design is None:
         return load_error
-    selected = next((output for output in outputs if output.output_id == output_id), None)
+    selected = next((o for o in design.outputs if o.output_id == output_id), None)
     if selected is None:
         return "missing_output"
 
@@ -847,7 +868,7 @@ def export_stl(
 
 
 def _render_output(
-    output: Output, output_root: Path
+    output: Output, output_root: Path, figures: dict[str, str]
 ) -> tuple[str | None, dict[str, object] | None]:
     if isinstance(output.geometry, cq.Assembly):
         assembly = output.geometry
@@ -896,8 +917,18 @@ def _render_output(
     for name, direction, screen_right in PROJECTIONS:
         projection_path = projection_root / f"{name}.svg"
         try:
-            svg = _get_svg(compound, direction, screen_right)
+            paths, projected_bounds = _project(compound, direction, screen_right)
+            svg = _get_svg(paths, projected_bounds)
             projection_path.write_text(svg, encoding="utf-8")
+            view = "iso" if name == "isometric" else name
+            if output.drawing is not None and view == output.drawing.view:
+                drawing_path = output_root / "drawing.svg"
+                figure = render_figure(output.drawing, compound, paths)
+                drawing_path.write_text(render_page(figure), encoding="utf-8")
+                if output.output_id in figures:
+                    figures[output.output_id] = figure
+                if not _validate_svg(drawing_path):
+                    return "invalid_svg", None
             if name == "isometric":
                 preview_path.write_text(svg, encoding="utf-8")
         except BaseException:
@@ -948,15 +979,18 @@ def render(
     except OSError:
         return "output_create_failed"
 
-    result_error, outputs = _load_outputs(project_root, source_path, dependency_root)
-    if result_error is not None or outputs is None:
+    result_error, design = _load_outputs(project_root, source_path, dependency_root)
+    if result_error is not None or design is None:
         _remove_output_tree(temporary_root)
         return result_error
 
     summaries = []
-    for output in outputs:
+    sheets = design.sheets
+    figures = {key: "" for sheet in sheets for key, _ in sheet.drawings}
+    primary = next(o.output_id for o in design.outputs if o.primary)
+    for output in design.outputs:
         output_path = temporary_root / "outputs" / output.output_id
-        output_error, facts = _render_output(output, output_path)
+        output_error, facts = _render_output(output, output_path, figures)
         if output_error is not None or facts is None:
             _remove_output_tree(temporary_root)
             return output_error
@@ -965,9 +999,27 @@ def render(
                 "output_id": output.output_id,
                 "role": output.role,
                 "primary": output.primary,
+                "printable": output.printable,
                 "facts": facts,
+                **({"drawing": True} if output.drawing is not None else {}),
+                **({"instructions": True} if output.primary and sheets else {}),
+                **({"instruction_pages": len(sheets)} if output.primary and len(sheets) > 1 else {}),
             }
         )
+
+    for page, sheet in enumerate(sheets, start=1):
+        path = temporary_root / "outputs" / primary / _instruction_filename(page)
+        try:
+            svg = render_sheet(sheet, figures, page)
+            if len(svg.encode("utf-8")) > MAX_INSTRUCTIONS_BYTES:
+                raise ValueError("instructions too large")
+            path.write_text(svg, encoding="utf-8")
+        except BaseException:
+            _remove_output_tree(temporary_root)
+            return "svg_export_failed"
+        if not _validate_svg(path):
+            _remove_output_tree(temporary_root)
+            return "invalid_svg"
 
     manifest = {"format": "faktory-outputs-v1", "outputs": summaries}
     try:
@@ -978,7 +1030,7 @@ def render(
     except BaseException:
         _remove_output_tree(temporary_root)
         return "manifest_export_failed"
-    if not _bundle_within_limit(temporary_root, outputs):
+    if not _bundle_within_limit(temporary_root, design):
         _remove_output_tree(temporary_root)
         return "bundle_too_large"
     try:

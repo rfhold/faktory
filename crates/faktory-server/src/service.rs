@@ -187,6 +187,10 @@ mod tests {
 
     fn rendered() -> RenderedOutput {
         let summary = ModelOutputSummaryRecord {
+            drawing: false,
+            instructions: false,
+            instruction_pages: None,
+            printable: None,
             output_id: "primary".to_owned(),
             role: OutputRoleRecord::Assembly,
             primary: true,
@@ -207,6 +211,8 @@ mod tests {
             .canonical_bytes()
             .expect("manifest"),
             outputs: vec![RenderedModelOutput {
+                drawing: None,
+                instructions: Vec::new(),
                 summary,
                 glb: Bytes::from_static(b"glb"),
                 preview: Bytes::from_static(b"<svg></svg>"),
