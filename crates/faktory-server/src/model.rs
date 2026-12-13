@@ -534,8 +534,12 @@ impl Repository {
         drop(self.changes.send(ModelChange(None)));
         let prefix = format!("models/{model_id}/");
         let releases = format!("{prefix}releases/");
-        for child in self.store.list(&prefix).await? {
-            if child == key || child.starts_with(&releases) {
+        let children = self.store.list(&prefix).await?;
+        if children.iter().any(|child| child.starts_with(&releases)) {
+            return Err(RepositoryError::Conflict);
+        }
+        for child in children {
+            if child == key {
                 continue;
             }
             match self.store.get(&child).await {
