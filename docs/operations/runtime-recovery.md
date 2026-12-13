@@ -6,7 +6,9 @@ The repository implements the model-dependency cutover, model-release rollout re
 
 ## Topology
 
-The MVP has one Rust server replica, one bounded in-process render queue, and one isolated AMD64 visual-renderer replica. Production uses external Ceph S3, Authentik, PostgreSQL, and ingress dependencies. The server requires `FAKTORY_VISUAL_RENDERER_URL` in production. Its default visual request timeout is 30 seconds.
+The MVP has one Rust server replica, one bounded in-process render queue, and one isolated AMD64 visual-renderer replica. Production uses external Ceph S3, Authentik, PostgreSQL, and ingress dependencies. The server requires `FAKTORY_VISUAL_RENDERER_URL` in production. Its default visual request timeout is 70 seconds.
+
+If model deletion reports a storage error after the catalog entry disappears, retry `model.destroy` with the same model ID and expected revision to finish cleanup. The deletion marker reserves the ID. Use a server version that understands deletion markers when recovering this bucket.
 
 Compose substitutes single-node Garage and local PostgreSQL services. It also builds one AMD64 visual renderer and configures its internal URL. Compose sets `FAKTORY_AUTH_MODE=disabled`, publishes Faktory on `0.0.0.0:8080`, and sets `FAKTORY_PUBLIC_BASE_URL=http://172.16.1.40:8080`. The service accepts unauthenticated LAN traffic, so use it only on a trusted private network and restrict TCP 8080 with the host firewall. Garage stays on loopback. PostgreSQL and the worker have no host ports. Disabled mode bypasses OAuth redirect validation, but generated absolute URLs use the configured public base. The single server replica remains a correctness constraint. Do not scale it without designs for render leases, metadata concurrency, and watch fanout.
 

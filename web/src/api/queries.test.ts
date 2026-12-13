@@ -24,4 +24,17 @@ describe("model watch cache updates", () => {
       "Two",
     ]);
   });
+
+  it("clears a removed model's cached detail and views after reconnect", () => {
+    const client = new QueryClient();
+    const model = makeModel("part", "Part");
+    replaceModels(client, [model]);
+    client.setQueryData(modelKeys.views(model.id), { views: [] });
+
+    replaceModels(client, []);
+
+    expect(client.getQueryData(modelKeys.all)).toEqual([]);
+    expect(client.getQueryData(modelKeys.detail(model.id))).toBeUndefined();
+    expect(client.getQueryData(modelKeys.views(model.id))).toBeUndefined();
+  });
 });

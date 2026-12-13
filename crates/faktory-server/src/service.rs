@@ -147,11 +147,12 @@ impl FaktoryService for FaktoryGrpcService {
             event: Some(Event::InitialSnapshot(ModelSnapshot { models })),
         });
         let changes = BroadcastStream::new(receiver).map(|result| match result {
-            Ok(change) => Ok(WatchModelsResponse {
+            Ok(crate::model::ModelChange(Some(model))) => Ok(WatchModelsResponse {
                 event: Some(Event::ModelChanged(ModelChanged {
-                    model: Some(change.0.to_proto()),
+                    model: Some(model.to_proto()),
                 })),
             }),
+            Ok(crate::model::ModelChange(None)) => Err(Status::unavailable("catalog changed")),
             Err(_) => Err(Status::resource_exhausted("watch stream lagged")),
         });
         Ok(Response::new(Box::pin(once(initial).chain(changes))))

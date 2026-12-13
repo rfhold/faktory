@@ -176,6 +176,10 @@ impl VisualRenderer for HttpVisualRenderer {
         .map_err(|_| VisualRendererError::Unavailable)?
         .map_err(|_| VisualRendererError::Unavailable)?;
         if response.status().is_redirection() || response.status().is_server_error() {
+            tracing::warn!(
+                status = response.status().as_u16(),
+                "visual render request failed"
+            );
             return Err(VisualRendererError::Unavailable);
         }
         if !response.status().is_success() {

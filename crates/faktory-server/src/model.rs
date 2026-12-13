@@ -408,7 +408,14 @@ pub struct LoadedView {
 }
 
 #[derive(Clone, Debug)]
-pub struct ModelChange(pub ModelRecord);
+pub struct ModelChange(pub Option<ModelRecord>);
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredModel {
+    Deleted { deleted_revision: String },
+    Active(Box<ModelRecord>),
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -472,7 +479,11 @@ impl Repository {
     pub async fn list_models(&self) -> Result<Vec<ModelRecord>, RepositoryError> {
         let mut models = Vec::new();
         for key in self.model_keys().await? {
-            models.push(self.load_model_key(&key).await?.record);
+            match self.load_model_key(&key).await {
+                Ok(model) => models.push(model.record),
+                Err(RepositoryError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
         }
         models.sort_by(|left, right| left.id.cmp(&right.id));
         Ok(models)
@@ -480,13 +491,76 @@ impl Repository {
 
     pub async fn get_model(&self, model_id: &str) -> Result<LoadedModel, RepositoryError> {
         validate_model_id(model_id)?;
-        let (record, storage_etag) = self.load_json::<ModelRecord>(&model_key(model_id)).await?;
-        validate_model_record(&record, model_id)?;
-        validate_post_cutover_model_record(&record)?;
-        Ok(LoadedModel {
-            record,
-            storage_etag,
-        })
+        self.load_model_key(&model_key(model_id)).await
+    }
+
+    pub async fn destroy_model(
+        &self,
+        model_id: &str,
+        expected_revision: &str,
+    ) -> Result<(), RepositoryError> {
+        validate_model_id(model_id)?;
+        validate_revision(expected_revision)?;
+        let _guard = self.mutations.lock().await;
+        let key = model_key(model_id);
+        let (stored, etag) = self.load_json::<StoredModel>(&key).await?;
+        match stored {
+            StoredModel::Active(record) => {
+                validate_model_record(&record, model_id)?;
+                validate_post_cutover_model_record(&record)?;
+                if record.desired_source_revision != expected_revision
+                    || matches!(
+                        record.render_state,
+                        StoredRenderState::Pending | StoredRenderState::Rendering
+                    )
+                {
+                    return Err(RepositoryError::Conflict);
+                }
+                self.require_unpublished(model_id).await?;
+                self.put_json(
+                    &key,
+                    &StoredModel::Deleted {
+                        deleted_revision: expected_revision.to_owned(),
+                    },
+                    PutCondition::Matches(etag),
+                )
+                .await?;
+            }
+            StoredModel::Deleted { deleted_revision } if deleted_revision == expected_revision => {
+                self.require_unpublished(model_id).await?;
+            }
+            StoredModel::Deleted { .. } => return Err(RepositoryError::Conflict),
+        }
+        drop(self.changes.send(ModelChange(None)));
+        let prefix = format!("models/{model_id}/");
+        let releases = format!("{prefix}releases/");
+        for child in self.store.list(&prefix).await? {
+            if child == key || child.starts_with(&releases) {
+                continue;
+            }
+            match self.store.get(&child).await {
+                Ok(object) => match self.store.delete(&child, &object.etag).await {
+                    Ok(()) | Err(StorageError::NotFound) => {}
+                    Err(error) => return Err(error.into()),
+                },
+                Err(StorageError::NotFound) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    async fn require_unpublished(&self, model_id: &str) -> Result<(), RepositoryError> {
+        if self
+            .store
+            .list(&format!("models/{model_id}/releases/"))
+            .await?
+            .is_empty()
+        {
+            Ok(())
+        } else {
+            Err(RepositoryError::Conflict)
+        }
     }
 
     pub async fn list_views(&self, model_id: &str) -> Result<Vec<ViewRecord>, RepositoryError> {
@@ -1219,11 +1293,14 @@ impl Repository {
             .and_then(|key| key.strip_suffix("/model.json"))
             .filter(|model_id| !model_id.contains('/'))
             .ok_or(RepositoryError::Corrupt)?;
-        let (record, storage_etag) = self.load_json::<ModelRecord>(key).await?;
+        let (stored, storage_etag) = self.load_json::<StoredModel>(key).await?;
+        let StoredModel::Active(record) = stored else {
+            return Err(RepositoryError::NotFound);
+        };
         validate_model_record(&record, model_id)?;
         validate_post_cutover_model_record(&record)?;
         Ok(LoadedModel {
-            record,
+            record: *record,
             storage_etag,
         })
     }
@@ -1335,7 +1412,7 @@ impl Repository {
     ) -> Result<(), RepositoryError> {
         self.put_json(&model_key(&record.id), record, condition)
             .await?;
-        drop(self.changes.send(ModelChange(record.clone())));
+        drop(self.changes.send(ModelChange(Some(record.clone()))));
         Ok(())
     }
 
@@ -2816,6 +2893,70 @@ mod tests {
             .await
             .expect("complete");
         model.desired_source_revision
+    }
+
+    #[tokio::test]
+    async fn destroy_model_hides_unpublished_model_and_retries_cleanup() {
+        let store = Arc::new(FailingStore::default());
+        let repository = Repository::new(store.clone(), 8);
+        let model = repository
+            .create_model("part", "Part", b"source")
+            .await
+            .unwrap();
+        let revision = &model.desired_source_revision;
+        assert_eq!(
+            repository.destroy_model("part", revision).await,
+            Err(RepositoryError::Conflict)
+        );
+        repository
+            .complete_render("part", revision, rendered(b"glb"))
+            .await
+            .unwrap();
+        assert_eq!(
+            repository.destroy_model("part", &"0".repeat(64)).await,
+            Err(RepositoryError::Conflict)
+        );
+        store.fail_delete.store(true, Ordering::SeqCst);
+        assert_eq!(
+            repository.destroy_model("part", revision).await,
+            Err(RepositoryError::Unavailable)
+        );
+        assert!(repository.list_models().await.unwrap().is_empty());
+        assert!(matches!(
+            repository.get_model("part").await,
+            Err(RepositoryError::NotFound)
+        ));
+        assert!(matches!(
+            repository.create_model("part", "Part", b"new").await,
+            Err(RepositoryError::Conflict)
+        ));
+        store.fail_delete.store(false, Ordering::SeqCst);
+        repository.destroy_model("part", revision).await.unwrap();
+        repository.destroy_model("part", revision).await.unwrap();
+        assert_eq!(
+            store.list("models/part/").await.unwrap(),
+            vec![model_key("part")]
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_model_refuses_published_model() {
+        let repository = repository();
+        let revision = render_publishable_drawing(&repository).await;
+        let version = semver::Version::new(1, 0, 0);
+        repository
+            .publish_model_release("part", version, &revision)
+            .await
+            .unwrap();
+        assert_eq!(
+            repository.destroy_model("part", &revision).await,
+            Err(RepositoryError::Conflict)
+        );
+        assert!(repository.get_model("part").await.is_ok());
+        assert_eq!(
+            repository.list_model_releases("part").await.unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]

@@ -24,6 +24,7 @@ File templates use ordinary `{path}` expansion for the whole nested path as one 
 | `create` action `file.create` | `model_id`, `expected_revision`, `path`, `content`; existing paths are rejected, never replaced. |
 | `edit` | Exactly `uri`, `expected_revision`, `edits` (1-256). Desired file or hints URI only; atomic text operations. |
 | `destroy` action `file.destroy` | `model_id`, `expected_revision`, `path`; generated AGENTS.md and the entrypoint cannot be removed. |
+| `destroy` action `model.destroy` | `model_id` and `expected_revision`; permanently deletes an unpublished model without queued or active renders. Confirm the exact model and revision first. Retrying the same revision resumes interrupted cleanup. The ID cannot be reused. |
 | `execute` | `model.set-name(model_id,expected_revision,name)`, `file.rename(model_id,expected_revision,from,to)`, `entrypoint.set(model_id,expected_revision,path)`, `dependencies.set(model_id,expected_revision,requirements)`. |
 | `execute` action `model.render.retry` | `model_id`; retries failed desired revision with stored exact lock closure, never re-resolves releases or changes revision identity. |
 

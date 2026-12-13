@@ -135,7 +135,9 @@ No tool accepts an arbitrary filter. File templates use ordinary `{path}` expans
 | Tool | Actions and arguments |
 | --- | --- |
 | `create` | `model.create`: `model_id`, `name`, `files`, `entrypoint`, optional `requirements` and `hints`; `file.create`: `model_id`, `expected_revision`, `path`, `content`; `view.create`: `model_id`, `view` with an empty/omitted ID and no etag. Existing model IDs and file paths are never upserted; view IDs are server-generated. |
-| `destroy` | `file.destroy`: `model_id`, `expected_revision`, `path`; `view.destroy`: `model_id`, `view_id`, `expected_etag`. Only existing caller files and saved views can be removed. Generated AGENTS.md, the entrypoint, models, and releases cannot be deleted. |
+| `destroy` | `file.destroy`: `model_id`, `expected_revision`, `path`; `view.destroy`: `model_id`, `view_id`, `expected_etag`; `model.destroy`: `model_id`, `expected_revision`. Generated AGENTS.md, the entrypoint, and model releases cannot be deleted. |
+
+`model.destroy` rejects models with any published release or pending or active renders. It replaces the model record with a deletion marker before deleting project files, views, and rendered outputs. Retrying the same exact revision resumes cleanup. The marker reserves the ID and keeps the model out of the catalog.
 | `execute` | `model.set-name`: `model_id`, `expected_revision`, `name`; `file.rename`: `model_id`, `expected_revision`, `from`, `to`; `entrypoint.set`: `model_id`, `expected_revision`, `path`; `dependencies.set`: `model_id`, `expected_revision`, `requirements`; `view.update`: `model_id`, `view` with existing ID, `expected_etag`; `view.set-default`: `model_id`, `view_id`; `model.render.retry`: `model_id`; `model.release.publish`: `model_id`, `version`, `expected_revision`. |
 | `query` | `model.glob`: `model_id`, `pattern`, optional `revision`; `model.grep`: `model_id`, `pattern`, optional `include`, `revision`, and `limit`; `view.render`: `model_id`, `view_id`. Search bounds remain unchanged. Only the saved-view query may render on demand and returns a semantic MCP image block. |
 

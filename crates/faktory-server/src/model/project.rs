@@ -782,10 +782,10 @@ impl Repository {
         self.validate_project_closure(model_id, project.clone())
             .await?;
         let _guard = self.mutations.lock().await;
-        match self.get_model(model_id).await {
+        match self.store.get(&super::model_key(model_id)).await {
             Ok(_) => return Err(RepositoryError::Conflict),
-            Err(RepositoryError::NotFound) => {}
-            Err(error) => return Err(error),
+            Err(crate::storage::StorageError::NotFound) => {}
+            Err(error) => return Err(error.into()),
         }
         let revision = project.digest()?;
         self.put_immutable(

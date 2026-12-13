@@ -63,7 +63,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 fn visual_renderer_from_env(
     auth: &AuthConfig,
 ) -> Result<VisualRendererConfig, Box<dyn Error + Send + Sync>> {
-    let timeout = Duration::from_secs(parse("FAKTORY_VISUAL_RENDER_TIMEOUT_SECONDS", 30)?);
+    let timeout = Duration::from_secs(parse("FAKTORY_VISUAL_RENDER_TIMEOUT_SECONDS", 70)?);
     match env::var("FAKTORY_VISUAL_RENDERER_URL") {
         Ok(base_url) => Ok(VisualRendererConfig::Http { base_url, timeout }),
         Err(env::VarError::NotPresent) if matches!(auth, AuthConfig::Disabled) => {

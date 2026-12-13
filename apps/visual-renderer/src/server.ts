@@ -81,8 +81,8 @@ export class VisualRendererServer {
     private readonly engine: Renderer,
     private readonly deadlineMs = RENDER_DEADLINE_MS,
   ) {
-    if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs >= 30_000) {
-      throw new Error("render deadline must be between 1 and 29999 milliseconds");
+    if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > RENDER_DEADLINE_MS) {
+      throw new Error(`render deadline must be between 1 and ${RENDER_DEADLINE_MS} milliseconds`);
     }
   }
 
@@ -108,7 +108,7 @@ export class VisualRendererServer {
         else response.destroy();
       });
     });
-    this.server.requestTimeout = 35_000;
+    this.server.requestTimeout = RENDER_DEADLINE_MS + 10_000;
     this.server.headersTimeout = 10_000;
     await new Promise<void>((resolve, reject) => {
       this.server!.once("error", reject);

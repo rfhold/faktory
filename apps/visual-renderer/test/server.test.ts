@@ -34,13 +34,13 @@ describe("render HTTP protocol", () => {
     const engine: Renderer = { ready: true, render: async () => result };
     expect(() => new VisualRendererServer(engine, 0)).toThrow();
     expect(() => new VisualRendererServer(engine, 29_999)).not.toThrow();
-    expect(() => new VisualRendererServer(engine, 30_000)).toThrow();
+    expect(() => new VisualRendererServer(engine, 60_001)).toThrow();
   });
 
   async function start(engine: Renderer = {
       ready: true,
       render: async () => result,
-    }, deadlineMs = 25_000): Promise<string> {
+    }, deadlineMs = 60_000): Promise<string> {
     server = new VisualRendererServer(engine, deadlineMs);
     await server.start(0);
     return `http://127.0.0.1:${server.port}`;

@@ -152,7 +152,11 @@ impl Repository {
         if consumer_id == release.model_id {
             return Ok(RolloutModelState::NotEligible);
         }
-        let model = self.get_model(consumer_id).await?.record;
+        let model = match self.get_model(consumer_id).await {
+            Ok(model) => model.record,
+            Err(RepositoryError::NotFound) => return Ok(RolloutModelState::NotEligible),
+            Err(error) => return Err(error),
+        };
         let project = self
             .get_project(consumer_id, &model.desired_source_revision)
             .await?;

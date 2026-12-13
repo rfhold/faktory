@@ -3,6 +3,7 @@ import {
   CANONICAL_NAMES,
   CONTEXT_CLOSE_GRACE_MS,
   RECIPE,
+  RENDER_DEADLINE_MS,
   RENDER_HEIGHT,
   RENDER_WIDTH,
 } from "./constants.js";
@@ -136,7 +137,7 @@ export class RenderEngine {
         }
       });
       const page = await context.newPage();
-      page.setDefaultTimeout(30_000);
+      page.setDefaultTimeout(RENDER_DEADLINE_MS);
       await page.goto(job.pageUrl, { waitUntil: "load" });
       await page.evaluate(async (modelUrl) => {
         const harness = (window as unknown as {

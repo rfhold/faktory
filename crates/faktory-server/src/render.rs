@@ -570,6 +570,7 @@ async fn claim_render(repository: &Repository, job: &RenderJob) -> bool {
     for attempt in 0..5 {
         match repository.set_rendering(&job.model_id, &job.revision).await {
             Ok(claimed) => return claimed,
+            Err(RepositoryError::NotFound) => return false,
             Err(_) if attempt < 4 => {
                 tokio::time::sleep(delay).await;
                 delay = delay.saturating_mul(2);

@@ -229,7 +229,7 @@ describe("preview declarations", () => {
     assert.equal(secret.FAKTORY_S3_SECRET_KEY, "generated-secret");
     assert.equal(secret.FAKTORY_S3_REGION, "us-east-1");
     assert.equal(secret.FAKTORY_VISUAL_RENDERER_URL, "http://visual-renderer.faktory-test.svc.cluster.local:8081");
-    assert.equal(secret.FAKTORY_VISUAL_RENDER_TIMEOUT_SECONDS, "30");
+    assert.equal(secret.FAKTORY_VISUAL_RENDER_TIMEOUT_SECONDS, "70");
     assert.deepEqual(
       container.volumeMounts.find(({ name }: { name: string }) => name === "tmp"),
       { name: "tmp", mountPath: "/tmp" },
@@ -261,8 +261,8 @@ describe("preview declarations", () => {
     assert.deepEqual(container.securityContext.capabilities.drop, ["ALL"]);
     assert.equal(container.securityContext.seccompProfile.type, "Unconfined");
     assert.deepEqual(container.resources, {
-      requests: { cpu: "250m", memory: "512Mi" },
-      limits: { cpu: "1", memory: "1Gi" },
+      requests: { cpu: "500m", memory: "512Mi" },
+      limits: { cpu: "2", memory: "1Gi" },
     });
     assert.deepEqual(container.volumeMounts, [{ name: "tmp", mountPath: "/tmp" }]);
     assert.deepEqual(pod.volumes, [{ name: "tmp", emptyDir: { medium: "Memory", sizeLimit: "256Mi" } }]);

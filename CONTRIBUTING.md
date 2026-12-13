@@ -167,7 +167,7 @@ This local command renders the constraint-derived bench example and validates it
 
 Compose initializes Garage and Faktory PostgreSQL from named volumes. It also starts one AMD64 visual renderer on internal service port `8081`. The worker has no host port.
 
-Faktory uses `FAKTORY_VISUAL_RENDERER_URL=http://visual-renderer:8081` and `FAKTORY_VISUAL_RENDER_TIMEOUT_SECONDS=30`. Faktory waits for the worker readiness check before startup.
+Faktory uses `FAKTORY_VISUAL_RENDERER_URL=http://visual-renderer:8081` and `FAKTORY_VISUAL_RENDER_TIMEOUT_SECONDS=70`. Faktory waits for the worker readiness check before startup.
 
 Compose also publishes the static companion host on `http://172.16.1.40:8082`.
 Faktory supplies that origin through runtime configuration; the host permits parent `http://172.16.1.40:8080`.

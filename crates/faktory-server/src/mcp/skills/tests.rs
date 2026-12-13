@@ -202,7 +202,7 @@ async fn http_tools_preserve_uniform_names_and_schema_snapshot() {
         crate::model::project::hex_digest(Sha256::digest(serde_json::to_vec(&schemas).unwrap()));
     assert_eq!(
         digest,
-        "8f14b0c078c98ea8a9cd671efc4c2c47ca4b4433645652d768ada531452b3e26"
+        "23ffa6ce7c603c142dfb81999327c33ba0bc166ddc5c7f2ab5612c86c777217c"
     );
 }
 

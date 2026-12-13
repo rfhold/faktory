@@ -789,6 +789,17 @@ impl FaktoryMcp {
         call: McpToolCall,
     ) -> ServerResult<McpToolResult> {
         let output = match (tool, action) {
+            ("destroy", "model.destroy") => {
+                let input: ModelDestroyInput = parse(call)?;
+                let repository = self.repository.clone();
+                let task = tokio::spawn(async move {
+                    repository
+                        .destroy_model(&input.model_id, &input.expected_revision)
+                        .await?;
+                    Ok(json!({"model_id":input.model_id,"deleted":true}))
+                });
+                task.await.unwrap_or(Err(RepositoryError::Unavailable))
+            }
             ("create", "model.create") => {
                 let input = parse(call)?;
                 create_and_schedule(self.repository.clone(), self.renders.clone(), input)
@@ -1057,6 +1068,13 @@ struct NameInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ModelDestroyInput {
+    model_id: String,
+    expected_revision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProjectActionInput {
     model_id: String,
     expected_revision: String,
@@ -1259,9 +1277,9 @@ pub(super) fn definitions() -> Vec<McpToolDefinition> {
         ),
         definition(
             "destroy",
-            "Guarded removal of an existing caller file or saved view. Models and releases cannot be deleted.",
+            "Guarded removal of an existing caller file, saved view, or unpublished model. Model releases cannot be deleted.",
             false,
-            json!({"type":"object","oneOf":[project_action_schema("file.destroy"),variant("view.destroy",view_destroy)]}),
+            json!({"type":"object","oneOf":[project_action_schema("file.destroy"),variant("view.destroy",view_destroy),variant("model.destroy",object(json!({"model_id":model_id_property(),"expected_revision":revision_schema("Exact desired project revision.")}),&["model_id","expected_revision"]))]}),
         ),
         definition(
             "execute",
