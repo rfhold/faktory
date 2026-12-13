@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Faktory · Parametric CAD over MCP</title>
+  <meta name="description" content="Build CadQuery models with an AI agent. Inspect geometry, reuse parts and produce dimensioned drawings, PDF guides and printable STL files.">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header>
+    <a class="brand" href="/">Faktory</a>
+    <nav><a href="#examples">Examples</a><a href="https://github.com/rfhold/faktory">GitHub ↗</a></nav>
+  </header>
+  <main>
+    <section>
+      <small>CadQuery / Python / MCP</small>
+      <h1>Parametric CAD<br> for AI agents.</h1>
+      <p>Faktory is a CAD server. An agent connects through the Model Context Protocol (MCP), writes a Python model and gets back geometry it can inspect.</p>
+      <p>Describe a part and its constraints. Change a dimension, compare views, then export a print file or a set of workshop drawings.</p>
+      <a class="action" href="#examples">View examples ↓</a>
+    </section>
+    <figure>
+      <figcaption>Fig. 01 <span>Banana Pi M7 / Exploded view</span></figcaption>
+      <a href="/case.html"><img src="./assembly.webp" width="1800" height="1332" alt="See how the tray, board and shell fit together in the M7 case."></a>
+    </figure>
+  </main>
+  <section class="notes">
+    <h2>Workflow</h2>
+    <div><h3>Define the parts</h3><p>CadQuery expresses dimensions and relationships in code. Set a shelf width once and use it for both the shelf and its cutouts.</p></div>
+    <div><h3>Inspect a revision</h3><p>Request a shaded image or save a camera view for later comparisons. Open the GLB model in <a href="https://artifacts.rholden.dev/">Artifacts</a> to rotate it yourself.</p></div>
+    <div><h3>Reuse the model</h3><p>Publish a fixed revision and reference that release from another project. A new part design won’t change an assembly until you update its dependency.</p></div>
+  </section>
+  <section id="examples">
+    <h2>Examples</h2>
+    <a class="entry" href="/case.html">
+      <img src="./assembly.webp" alt="">
+      <div><small>01 / 3D print</small><h3>Banana Pi M7 case</h3><p>Fit a shell around a board. Separate the printable parts from the reference hardware.</p></div>
+    </a>
+    <a class="entry" href="/bench.html">
+      <img src="./elevation.webp" alt="">
+      <div><small>02 / Woodwork</small><h3>Shoe bench</h3><p>Turn four boards into a cut list, dimensioned views and an assembly sequence.</p></div>
+    </a>
+  </section>
+  <footer><a href="https://github.com/rfhold/faktory">Local setup ↗</a><a href="https://github.com/rfhold/faktory/blob/main/docs/architecture/protocol.md">MCP protocol ↗</a></footer>
+</body>
+</html>
