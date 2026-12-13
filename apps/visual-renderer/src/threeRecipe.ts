@@ -18,7 +18,12 @@ import {
   type Camera,
   type WebGLRendererParameters,
 } from "three";
-import { Projection } from "../../../proto/gen/ts/faktory/v1/faktory_pb";
+
+export enum Projection {
+  UNSPECIFIED = 0,
+  PERSPECTIVE = 1,
+  ORTHOGRAPHIC = 2,
+}
 
 export interface CameraSnapshot {
   target: { x: number; y: number; z: number };

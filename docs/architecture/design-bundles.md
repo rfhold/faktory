@@ -4,7 +4,7 @@
 
 This document defines the implemented first-milestone multipart design-bundle contract. Direct CadQuery values remain supported through the documented one-output normalization. Repository state does not prove a preview or production deployment.
 
-This document owns result normalization, output identity, roles, primary selection, artifact eligibility, and exclusions. [`storage-rendering.md`](storage-rendering.md) owns immutable keys and atomic revision advancement. [`protocol.md`](protocol.md) owns MCP, protobuf, and HTTP exposure.
+This document defines result normalization, output identity, roles, primary selection, artifact eligibility, and exclusions. [`storage-rendering.md`](storage-rendering.md) defines immutable keys and atomic revision advancement. [`protocol.md`](protocol.md) defines MCP and signed print access.
 
 ## Python Result API
 
@@ -77,7 +77,7 @@ Each facts object contains total volume in cubic millimetres and source-coordina
 
 Only the primary output receives seven canonical shaded projections. Named-view renders also use only the primary output. Non-primary outputs have no canonical shaded set and no named-view render cache in this milestone.
 
-The browser can request a binary STL for any current-successful output. STL is an optional on-demand export, not a required render artifact or a source of output identity. On a cache miss, the server runs `python -m renderer export-stl <project_root> <entrypoint> <dependency_root> <output_file> <output_id>` against the exact project and locked dependency closure. The renderer selects the requested output and tessellates its placed geometry with absolute 0.1 mm linear and 0.1 rad angular deflection. The export accepts valid positive-volume solids. The Python worker applies a 64 MiB `RLIMIT_FSIZE` during the STL write, then validates the binary file before publication; Rust validates the exported file and bytes again. Binary structure checks do not prove a watertight mesh, dimensional fitness, or printability. Export failure does not fail the revision or change its render state. See [`storage-rendering.md`](storage-rendering.md) for cache semantics and [`protocol.md`](protocol.md) for download behavior.
+MCP clients can request a signed binary STL download for a current-successful output that declares `printable: true`. STL is an optional on-demand export. It does not determine output identity. On a cache miss, the server runs `python -m renderer export-stl <project_root> <entrypoint> <dependency_root> <output_file> <output_id>` against the exact project and locked dependency closure. The renderer selects the requested output and tessellates its placed geometry with absolute 0.1 mm linear and 0.1 rad angular deflection. The export accepts valid positive-volume solids. The Python worker applies a 64 MiB `RLIMIT_FSIZE` during the STL write, then validates the binary file before publication; Rust validates the exported file and bytes again. Binary structure checks do not prove a watertight mesh, dimensional fitness, or printability. Export failure does not fail the revision or change its render state. See [`storage-rendering.md`](storage-rendering.md) for cache semantics and [`protocol.md`](protocol.md) for download behavior.
 
 The complete immutable manifest is `outputs.json` with this canonical logical shape:
 

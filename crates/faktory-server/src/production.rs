@@ -1,7 +1,8 @@
-//! PostgreSQL-backed browser OIDC and hosted MCP OAuth runtime.
+//! PostgreSQL-backed hosted MCP OAuth runtime.
 
 use std::{collections::HashSet, fmt, fs, sync::Arc, time::Duration};
 
+use crate::Secret;
 use axum::response::IntoResponse as _;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use mcp::{
@@ -16,14 +17,11 @@ use mcp::{
 };
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use sqlx::PgPool;
-use url::Url;
-use waltr_server::{
-    access_auth::{AccessAuthConfig, AccessAuthHttpClient, AccessAuthenticator, OidcConfig},
-    persistence::{DatabaseBackend, DatabaseConfig, Persistence},
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
-
-use crate::Secret;
+use url::Url;
 
 const MCP_SCOPE: &str = "faktory:use";
 const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -38,7 +36,6 @@ pub struct ProductionAuthConfig {
     pub oidc_issuer: String,
     pub oidc_client_id: String,
     pub oidc_client_secret: Secret,
-    pub session_ttl: Duration,
     pub oauth_access_token_ttl: Duration,
     pub oauth_refresh_token_ttl: Duration,
     pub oauth_refresh_family_ttl: Duration,
@@ -57,7 +54,6 @@ impl fmt::Debug for ProductionAuthConfig {
             .field("public_base_url", &self.public_base_url)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_client_id", &self.oidc_client_id)
-            .field("session_ttl", &self.session_ttl)
             .field("oauth_access_token_ttl", &self.oauth_access_token_ttl)
             .field("oauth_refresh_token_ttl", &self.oauth_refresh_token_ttl)
             .field("oauth_refresh_family_ttl", &self.oauth_refresh_family_ttl)
@@ -82,8 +78,6 @@ impl ProductionAuthConfig {
         }
         if self.oidc_client_id.trim() != self.oidc_client_id
             || self.oidc_client_id.is_empty()
-            || self.session_ttl.is_zero()
-            || self.session_ttl > Duration::from_hours(720)
             || self.oauth_access_token_ttl.is_zero()
             || self.oauth_refresh_token_ttl.is_zero()
             || self.oauth_refresh_family_ttl < self.oauth_refresh_token_ttl
@@ -109,11 +103,6 @@ impl ProductionAuthConfig {
     }
 
     #[must_use]
-    pub fn browser_oidc_callback(&self) -> String {
-        format!("{}oidc/callback", self.public_base_url)
-    }
-
-    #[must_use]
     pub fn mcp_oidc_callback(&self) -> String {
         format!("{}oauth/oidc/callback", self.public_base_url)
     }
@@ -125,10 +114,8 @@ impl ProductionAuthConfig {
 }
 
 pub struct ProductionAuthRuntime {
-    pub browser: AccessAuthenticator,
     pub oauth: OAuthAuthorizationServer,
     pub oidc_owner: OidcResourceOwnerAuthenticator,
-    persistence: Persistence,
     pool: PgPool,
 }
 
@@ -144,53 +131,25 @@ impl ProductionAuthRuntime {
     #[allow(clippy::too_many_lines)]
     pub async fn initialize(config: &ProductionAuthConfig) -> Result<Self, String> {
         config.validate()?;
-        let database = DatabaseConfig::from_url(config.database_url.expose())
-            .map_err(|_| "invalid PostgreSQL configuration".to_owned())?;
-        if database.backend() != DatabaseBackend::PostgreSql {
+        let database_url = config.database_url.expose();
+        let url =
+            Url::parse(database_url).map_err(|_| "invalid PostgreSQL configuration".to_owned())?;
+        if !matches!(url.scheme(), "postgres" | "postgresql") {
             return Err("production authentication requires PostgreSQL".to_owned());
         }
-        let persistence = Persistence::initialize(database).await.map_err(|_| {
-            tracing::error!("failed to initialize browser-session persistence");
-            "failed to initialize browser-session persistence".to_owned()
-        })?;
-        let pool = persistence
-            .postgres_pool()
-            .ok_or_else(|| "production authentication requires PostgreSQL".to_owned())?
-            .clone();
-        sqlx::migrate!("./migrations")
-            .run(&pool)
+        let mut options: PgConnectOptions = database_url
+            .parse()
+            .map_err(|_| "invalid PostgreSQL configuration".to_owned())?;
+        if !url
+            .query_pairs()
+            .any(|(name, _)| matches!(name.as_ref(), "sslmode" | "ssl-mode"))
+        {
+            options = options.ssl_mode(PgSslMode::Require);
+        }
+        let pool = PgPoolOptions::new()
+            .connect_with(options)
             .await
-            .map_err(|_| "failed to apply Faktory authentication migrations".to_owned())?;
-        let browser_oidc = OidcConfig::new(
-            config.oidc_issuer.clone(),
-            config.oidc_client_id.clone(),
-            Some(config.oidc_client_secret.expose().to_owned()),
-            config.browser_oidc_callback(),
-            config.oidc_client_id.clone(),
-            ["openid", "profile", "email"].map(str::to_owned).to_vec(),
-            config.session_ttl,
-            false,
-            false,
-        )
-        .map_err(|_| "invalid browser OIDC configuration".to_owned())?;
-        let client = AccessAuthHttpClient::build(
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .timeout(Duration::from_secs(10)),
-        )
-        .map_err(|_| "failed to build OIDC client".to_owned())?;
-        let browser = AccessAuthenticator::initialize(
-            AccessAuthConfig::oidc(browser_oidc),
-            &persistence,
-            client,
-        )
-        .await
-        .map_err(|_| {
-            tracing::error!("failed to initialize browser OIDC");
-            "failed to initialize browser OIDC".to_owned()
-        })?;
-
+            .map_err(|_| "failed to connect to PostgreSQL for OAuth".to_owned())?;
         let store = Arc::new(
             PostgresOAuthAuthorizationStore::from_pool(pool.clone())
                 .await
@@ -201,6 +160,10 @@ impl ProductionAuthRuntime {
                 .await
                 .map_err(|_| "failed to initialize OAuth OIDC persistence".to_owned())?,
         );
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .map_err(|_| "failed to apply Faktory authentication migrations".to_owned())?;
         let entropy: Arc<dyn McpOAuthEntropy> = Arc::new(SystemEntropy);
         let owner_config = OidcResourceOwnerConfig::new(
             config.oidc_issuer.clone(),
@@ -270,21 +233,18 @@ impl ProductionAuthRuntime {
         }
         initialize_signing_key(&pool, store.as_ref(), &oauth, &config.oauth_issuer()).await?;
         Ok(Self {
-            browser,
             oauth,
             oidc_owner,
-            persistence,
             pool,
         })
     }
 
     pub async fn ready(&self) -> bool {
         tokio::time::timeout(READINESS_TIMEOUT, async {
-            self.persistence.ready().await.is_ok()
-                && sqlx::query_scalar::<_, i32>("SELECT 1")
-                    .fetch_one(&self.pool)
-                    .await
-                    .is_ok()
+            sqlx::query_scalar::<_, i32>("SELECT 1")
+                .fetch_one(&self.pool)
+                .await
+                .is_ok()
                 && self.oauth.validate_signing_key_readiness().await.is_ok()
         })
         .await
@@ -527,7 +487,6 @@ mod tests {
             oidc_client_id: "faktory".to_owned(),
             oidc_client_secret: Secret::new("long-production-client-secret".to_owned())
                 .expect("secret"),
-            session_ttl: Duration::from_hours(8),
             oauth_access_token_ttl: Duration::from_mins(15),
             oauth_refresh_token_ttl: Duration::from_hours(24),
             oauth_refresh_family_ttl: Duration::from_hours(720),
@@ -541,10 +500,6 @@ mod tests {
         assert!(config.validate().is_ok());
         assert_eq!(config.oauth_issuer(), "https://faktory.example/oauth");
         assert_eq!(config.mcp_resource(), "https://faktory.example/mcp");
-        assert_eq!(
-            config.browser_oidc_callback(),
-            "https://faktory.example/oidc/callback"
-        );
         assert_eq!(
             config.mcp_oidc_callback(),
             "https://faktory.example/oauth/oidc/callback"
@@ -570,7 +525,6 @@ mod tests {
             oidc_client_id: "faktory".to_owned(),
             oidc_client_secret: Secret::new("long-production-client-secret".to_owned())
                 .expect("secret"),
-            session_ttl: Duration::from_hours(8),
             oauth_access_token_ttl: Duration::from_mins(15),
             oauth_refresh_token_ttl: Duration::from_hours(24),
             oauth_refresh_family_ttl: Duration::from_hours(720),
@@ -685,7 +639,6 @@ mod tests {
             oidc_client_id: "faktory".to_owned(),
             oidc_client_secret: Secret::new("long-production-client-secret".to_owned())
                 .expect("secret"),
-            session_ttl: Duration::from_hours(8),
             oauth_access_token_ttl: Duration::from_mins(15),
             oauth_refresh_token_ttl: Duration::from_hours(24),
             oauth_refresh_family_ttl: Duration::from_hours(720),

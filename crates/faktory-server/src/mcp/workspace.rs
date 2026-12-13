@@ -547,7 +547,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn model_workspace_opens_guidance_and_reads_exact_revisions_with_bounds() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let created = repository
             .create_project_from_files(
                 "part",

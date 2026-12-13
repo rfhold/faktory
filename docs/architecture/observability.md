@@ -1,8 +1,8 @@
-# Observability and Browser Telemetry
+# Observability
 
 ## Status and Authority
 
-Server telemetry is implemented in [`crates/faktory-server/src/observability.rs`](../../crates/faktory-server/src/observability.rs), HTTP instrumentation in `app.rs`, profiling in `profiling.rs`, and lifecycle ordering in `main.rs`. Browser telemetry is implemented in [`web/src/telemetry.ts`](../../web/src/telemetry.ts), with build gating in `build.ts` and `vite.config.ts` and startup, route, and watch integration in `index.tsx`, `App.tsx`, and `api/watch.ts`. Pulumi declares destinations and identity inputs. These sources define emitted behavior; they do not prove that a collector or deployed workload exists.
+[`observability.rs`](../../crates/faktory-server/src/observability.rs) defines server telemetry. The server crate also defines HTTP instrumentation in `app.rs`, profiling in `profiling.rs`, and lifecycle order in `main.rs`. Pulumi declares telemetry destinations and identity inputs.
 
 ## Server Signals
 
@@ -22,7 +22,7 @@ Every request except `/health` and `/ready` receives an `http.server.request` sp
 | `http.server.request.count` | Bounded method and route, outcome, and status when available. |
 | `http.server.request.duration` | The completed-request attributes above, measured in seconds. |
 
-Methods are limited to standard HTTP method names or `OTHER`. Matched Axum route templates are used where available. Unmatched paths collapse to fixed classes for MCP, well-known, authentication, OAuth, OIDC, and Faktory service paths, or to `unmatched`; raw URLs, queries, IDs, and arbitrary paths are not attributes. A response below 500 records `success`, a 5xx response records `error`, and a dropped future records `cancelled` without a status. The request guard balances the active counter and records cancellation during unwinding or early drop. Probe exclusion prevents health traffic from affecting spans, metrics, or completion logs.
+Methods are limited to standard HTTP method names or `OTHER`. The server uses matched Axum route templates and fixed route classes. Other routes use `unmatched`. Raw URLs, queries, IDs, and arbitrary paths never appear as attributes. A response below 500 records `success`, a 5xx response records `error`, and a dropped future records `cancelled` without a status. The request guard balances the active counter and records cancellation during unwinding or early drop. Probe exclusion prevents health traffic from affecting spans, metrics, or completion logs.
 
 ## Safety and Lifecycle
 
@@ -34,14 +34,4 @@ Telemetry configuration and initialization occur before authentication, storage,
 
 CPU profiling is optional and disabled when `FAKTORY_PYROSCOPE_URL` is absent. When present, the value must be a credential-free HTTPS root with no path, query, or fragment. The Rust process uses the `pyroscope-rs` pprof backend at 100 Hz with application name `faktory`, package version, `service_namespace=faktory`, deployment environment, and optional namespace tags. Pod identity is deliberately excluded. Pulumi declares `https://telemetry.holdenitdown.net:4040`.
 
-Profiling covers only the Rust server process. It does not profile the renderer's Python subprocess or the browser. A 100 Hz profiler adds continuous sampling and upload overhead; operators may disable it by omitting the URL when that cost is unsuitable. Shutdown is bounded as described above, and a timed-out cleanup is detached rather than blocking process exit indefinitely.
-
-## Faro Contract and Privacy Exception
-
-The SPA uses `@grafana/faro-web-sdk` and `@grafana/faro-web-tracing` version `2.11.0`. Telemetry is compiled in only for Vite `build` with mode `production`. Preview images use that production build, so preview sends telemetry and reports `app.environment=production`; Faro cannot distinguish preview from production through that field.
-
-Faro uses the fixed endpoint `https://faro.holdenitdown.net/collect`, application name `faktory-spa`, bounded `web/package.json` version, and environment `production`. It initializes before Solid mounts, makes one initialization attempt, and fails open: setup or reporting failures do not block routing, watching, or rendering. Standard web instrumentations, tracing, navigation tracking, and session instrumentation remain enabled. There is no global `beforeSend` sanitizer, URL ignore list, or session-replay integration.
-
-Application-owned page and view values are normalized explicitly to `/`, `/models/:id`, or `/unknown`; query strings, fragments, and model IDs are not retained in those values. Custom `faktory.application_error` events contain only the controlled category `startup`, `dispatch`, or `recovery` and a lowercase bounded outcome, with invalid outcomes replaced by `unknown`.
-
-This is an approved privacy exception to the server signal policy. Waltr-default Faro instrumentation may collect URLs, console output, uncaught exceptions, browser and resource metadata, and session metadata before Faktory's explicit view normalization applies. Faktory does not claim that these standard payloads are sanitized. Sensitive data must not be written to browser URLs, console output, exception messages, or resource names. Session instrumentation is metadata collection, not session replay.
+Profiling covers only the Rust server process. A 100 Hz profiler adds continuous sampling and upload overhead. To disable it, omit the URL. If cleanup times out, the server detaches it to let the process exit.

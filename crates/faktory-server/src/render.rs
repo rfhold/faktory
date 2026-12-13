@@ -1870,7 +1870,7 @@ mod tests {
         crate::model::ModelRecord,
         Vec<u8>,
     ) {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let model = repository
             .create_model("part", "Part", b"result = 1")
             .await
@@ -1908,7 +1908,7 @@ mod tests {
 
     #[tokio::test]
     async fn materializes_root_project_export_and_dependency_manifest() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let model = repository
             .create_project_from_files(
                 "part",
@@ -2258,7 +2258,7 @@ mod tests {
         )
         .await
         .expect("write renderer");
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let model = repository
             .create_model("part", "Part", b"source")
             .await
@@ -2303,7 +2303,7 @@ mod tests {
             .join("../..")
             .canonicalize()
             .expect("workspace root");
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let model = repository
             .create_model(
                 "python-worker",
@@ -2361,7 +2361,7 @@ mod tests {
         )
         .await
         .expect("write renderer");
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let first = repository
             .create_model("part", "Part", b"first")
             .await
@@ -2429,7 +2429,7 @@ mod tests {
     #[tokio::test]
     async fn render_claim_exhaustion_degrades_readiness_and_logs_only_error_kind() {
         let store = Arc::new(TransientPutFailures::default());
-        let repository = Repository::new(store.clone(), 1);
+        let repository = Repository::new(store.clone());
         let readiness_repository = repository.clone();
         let model = repository
             .create_model(PRIVATE_SENTINEL, "Part", b"source")
@@ -2471,7 +2471,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_state_write_retries_transient_failures() {
         let store = Arc::new(TransientPutFailures::default());
-        let repository = Repository::new(store.clone(), 1);
+        let repository = Repository::new(store.clone());
         let model = repository
             .create_model("part", "Part", b"source")
             .await
@@ -2506,7 +2506,7 @@ mod tests {
     #[tokio::test]
     async fn immutable_output_conflict_fails_desired_revision_and_preserves_last_good() {
         let store = Arc::new(InMemoryObjectStore::default());
-        let repository = Repository::new(store.clone(), 1);
+        let repository = Repository::new(store.clone());
         let first = repository
             .create_model("part", "Part", b"first")
             .await
@@ -2585,7 +2585,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_terminal_completion_does_not_fail_newer_revision() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let first = repository
             .create_model("part", "Part", b"first")
             .await
@@ -2640,7 +2640,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_state_write_exhaustion_degrades_readiness_and_logs_only_error_kind() {
         let store = Arc::new(TransientPutFailures::default());
-        let repository = Repository::new(store.clone(), 1);
+        let repository = Repository::new(store.clone());
         let readiness_repository = repository.clone();
         let model = repository
             .create_model(PRIVATE_SENTINEL, "Part", b"source")
@@ -2686,7 +2686,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_and_dropped_reservations_free_capacity_without_admission() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let queue = RenderQueue::start(
             repository.clone(),
             RenderConfig {
@@ -2720,7 +2720,7 @@ mod tests {
 
     #[tokio::test]
     async fn closed_admission_is_unavailable_and_degrades_readiness() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let queue = RenderQueue::start(
             repository.clone(),
             RenderConfig {
@@ -2759,7 +2759,7 @@ mod tests {
             timeout: Duration::from_secs(2),
             max_output_bytes: 1024,
         };
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let queue = RenderQueue::start(repository.clone(), config).expect("render queue");
         let mut models = Vec::new();
         for (id, name) in [("one", "One"), ("two", "Two"), ("three", "Three")] {
@@ -2824,7 +2824,7 @@ mod tests {
             timeout: Duration::from_secs(2),
             max_output_bytes: 1024,
         };
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         for index in 0..6 {
             repository
                 .create_model(
@@ -2879,7 +2879,7 @@ mod tests {
             timeout: Duration::from_millis(500),
             max_output_bytes: 1024,
         };
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let model = repository
             .create_model("part", "Part", b"source")
             .await

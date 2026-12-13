@@ -18,7 +18,7 @@ use super::super::*;
 use crate::{render::RenderConfig, storage::InMemoryObjectStore};
 
 fn server() -> FaktoryMcp {
-    let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+    let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
     let renders = RenderQueue::start(
         repository.clone(),
         RenderConfig {

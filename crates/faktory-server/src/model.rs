@@ -13,12 +13,8 @@ use std::{
 };
 
 use bytes::Bytes;
-use faktory_proto::v1::{
-    Model, ModelGeometryFacts, ModelOutputSummary, NamedView, OutputRole, Projection, Quaternion,
-    RenderState, Vector3,
-};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::Mutex;
 
 use crate::storage::{ObjectStore, PutCondition, StorageError};
 
@@ -50,33 +46,11 @@ pub struct GeometryFactsRecord {
     pub size_millimeters: GeometrySizeRecord,
 }
 
-impl GeometryFactsRecord {
-    const fn to_proto(self) -> ModelGeometryFacts {
-        ModelGeometryFacts {
-            volume_cubic_millimeters: self.volume_cubic_millimeters,
-            size_millimeters: Some(Vector3 {
-                x: self.size_millimeters.x,
-                y: self.size_millimeters.y,
-                z: self.size_millimeters.z,
-            }),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimestampRecord {
     pub seconds: i64,
     pub nanos: i32,
-}
-
-impl TimestampRecord {
-    const fn to_proto(self) -> prost_types::Timestamp {
-        prost_types::Timestamp {
-            seconds: self.seconds,
-            nanos: self.nanos,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -97,34 +71,6 @@ pub struct ModelRecord {
 
 impl ModelRecord {
     #[must_use]
-    pub fn to_proto(&self) -> Model {
-        Model {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            desired_source_revision: self.desired_source_revision.clone(),
-            current_successful_source_revision: self.current_successful_source_revision.clone(),
-            render_state: match self.render_state {
-                StoredRenderState::Pending => RenderState::Pending,
-                StoredRenderState::Rendering => RenderState::Rendering,
-                StoredRenderState::Ready => RenderState::Ready,
-                StoredRenderState::Failed => RenderState::Failed,
-            }
-            .into(),
-            render_error: self.render_error.clone(),
-            default_view_id: self.default_view_id.clone(),
-            current_successful_facts: self
-                .current_successful_facts
-                .map(GeometryFactsRecord::to_proto),
-            updated_at: Some(self.updated_at.to_proto()),
-            current_successful_outputs: self
-                .effective_outputs()
-                .iter()
-                .map(ModelOutputSummaryRecord::to_proto)
-                .collect(),
-        }
-    }
-
-    #[must_use]
     pub fn effective_outputs(&self) -> Vec<ModelOutputSummaryRecord> {
         self.current_successful_outputs.clone()
     }
@@ -143,16 +89,6 @@ pub enum OutputRoleRecord {
     Assembly,
     Part,
     Tool,
-}
-
-impl OutputRoleRecord {
-    const fn to_proto(self) -> OutputRole {
-        match self {
-            Self::Assembly => OutputRole::Assembly,
-            Self::Part => OutputRole::Part,
-            Self::Tool => OutputRole::Tool,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -186,15 +122,6 @@ impl ModelOutputSummaryRecord {
             .then_some(Page::Drawing)
             .into_iter()
             .chain((1..=self.instruction_count()).map(Page::Instructions))
-    }
-
-    fn to_proto(&self) -> ModelOutputSummary {
-        ModelOutputSummary {
-            output_id: self.output_id.clone(),
-            role: self.role.to_proto().into(),
-            primary: self.primary,
-            facts: Some(self.facts.to_proto()),
-        }
     }
 }
 
@@ -318,6 +245,36 @@ impl TechnicalProjectionImages {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Projection {
+    Perspective = 1,
+    Orthographic = 2,
+}
+
+impl TryFrom<i32> for Projection {
+    type Error = RepositoryError;
+
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Perspective),
+            2 => Ok(Self::Orthographic),
+            _ => Err(RepositoryError::Corrupt),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ViewDraft {
+    pub id: String,
+    pub name: String,
+    pub target: [f64; 3],
+    pub rotation: [f64; 4],
+    pub projection: Option<Projection>,
+    pub distance: f64,
+    pub field_of_view_degrees: f64,
+    pub orthographic_scale: f64,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewRecord {
@@ -330,32 +287,6 @@ pub struct ViewRecord {
     pub field_of_view_degrees: f64,
     pub orthographic_scale: f64,
     pub etag: String,
-}
-
-impl ViewRecord {
-    #[must_use]
-    pub fn to_proto(&self) -> NamedView {
-        NamedView {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            target: Some(Vector3 {
-                x: self.target[0],
-                y: self.target[1],
-                z: self.target[2],
-            }),
-            rotation: Some(Quaternion {
-                x: self.rotation[0],
-                y: self.rotation[1],
-                z: self.rotation[2],
-                w: self.rotation[3],
-            }),
-            projection: self.projection,
-            distance: self.distance,
-            field_of_view_degrees: self.field_of_view_degrees,
-            orthographic_scale: self.orthographic_scale,
-            etag: self.etag.clone(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, thiserror::Error, Eq, PartialEq)]
@@ -407,9 +338,6 @@ pub struct LoadedView {
     storage_etag: String,
 }
 
-#[derive(Clone, Debug)]
-pub struct ModelChange(pub Option<ModelRecord>);
-
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum StoredModel {
@@ -433,26 +361,18 @@ pub struct EditedModel {
 #[derive(Clone, Debug)]
 pub struct Repository {
     store: Arc<dyn ObjectStore>,
-    changes: broadcast::Sender<ModelChange>,
     mutations: Arc<Mutex<()>>,
     degraded: Arc<AtomicBool>,
 }
 
 impl Repository {
     #[must_use]
-    pub fn new(store: Arc<dyn ObjectStore>, watch_capacity: usize) -> Self {
-        let (changes, _) = broadcast::channel(watch_capacity.max(1));
+    pub fn new(store: Arc<dyn ObjectStore>) -> Self {
         Self {
             store,
-            changes,
             mutations: Arc::new(Mutex::new(())),
             degraded: Arc::new(AtomicBool::new(false)),
         }
-    }
-
-    #[must_use]
-    pub fn subscribe(&self) -> broadcast::Receiver<ModelChange> {
-        self.changes.subscribe()
     }
 
     pub async fn ready(&self) -> Result<(), RepositoryError> {
@@ -531,7 +451,6 @@ impl Repository {
             }
             StoredModel::Deleted { .. } => return Err(RepositoryError::Conflict),
         }
-        drop(self.changes.send(ModelChange(None)));
         let prefix = format!("models/{model_id}/");
         let releases = format!("{prefix}releases/");
         let children = self.store.list(&prefix).await?;
@@ -593,7 +512,7 @@ impl Repository {
     pub async fn put_view(
         &self,
         model_id: &str,
-        view: NamedView,
+        view: ViewDraft,
         expected_etag: Option<&str>,
     ) -> Result<ViewRecord, RepositoryError> {
         let _guard = self.mutations.lock().await;
@@ -874,27 +793,6 @@ impl Repository {
         let primary = model.primary_output()?;
         self.geometry_output(model_id, revision, &primary.output_id)
             .await
-    }
-
-    pub async fn companion(
-        &self,
-        model_id: &str,
-        revision: &str,
-    ) -> Result<
-        Result<Option<crate::companion::Companion>, crate::companion::CompileError>,
-        RepositoryError,
-    > {
-        self.current_model(model_id, revision).await?;
-        let project = self.get_project(model_id, revision).await?;
-        let compiled_revision = revision.to_owned();
-        let compiled = tokio::task::spawn_blocking(move || {
-            crate::companion::compile(&project.files, &compiled_revision)
-        })
-        .await
-        .map_err(|_| RepositoryError::Corrupt)?;
-        // Recheck after compilation so a render advancement cannot disclose a historical page.
-        self.current_model(model_id, revision).await?;
-        Ok(compiled)
     }
 
     pub async fn geometry_output(
@@ -1416,7 +1314,6 @@ impl Repository {
     ) -> Result<(), RepositoryError> {
         self.put_json(&model_key(&record.id), record, condition)
             .await?;
-        drop(self.changes.send(ModelChange(Some(record.clone()))));
         Ok(())
     }
 
@@ -1595,11 +1492,11 @@ fn resolve_output(
         .ok_or(RepositoryError::NotFound)
 }
 
-const MIN_PROTO_TIMESTAMP_SECONDS: i64 = -62_135_596_800;
-const MAX_PROTO_TIMESTAMP_SECONDS: i64 = 253_402_300_799;
+const MIN_TIMESTAMP_SECONDS: i64 = -62_135_596_800;
+const MAX_TIMESTAMP_SECONDS: i64 = 253_402_300_799;
 
 fn validate_timestamp(timestamp: TimestampRecord) -> Result<(), RepositoryError> {
-    if (MIN_PROTO_TIMESTAMP_SECONDS..=MAX_PROTO_TIMESTAMP_SECONDS).contains(&timestamp.seconds)
+    if (MIN_TIMESTAMP_SECONDS..=MAX_TIMESTAMP_SECONDS).contains(&timestamp.seconds)
         && (0..1_000_000_000).contains(&timestamp.nanos)
     {
         Ok(())
@@ -1675,38 +1572,32 @@ pub(crate) fn validate_view_record(
                     || record.field_of_view_degrees >= 180.0
         )
         || matches!(projection, Projection::Orthographic if record.orthographic_scale <= 0.0)
-        || projection == Projection::Unspecified
     {
         return Err(RepositoryError::Corrupt);
     }
     Ok(())
 }
 
-fn validate_view(view: NamedView, id: String) -> Result<ViewRecord, RepositoryError> {
+fn validate_view(view: ViewDraft, id: String) -> Result<ViewRecord, RepositoryError> {
     validate_name(&view.name)?;
-    let target = view.target.ok_or(RepositoryError::Invalid)?;
-    let rotation = view.rotation.ok_or(RepositoryError::Invalid)?;
-    let values = [
-        target.x, target.y, target.z, rotation.x, rotation.y, rotation.z, rotation.w,
-    ];
-    if values.iter().any(|value| !value.is_finite())
+    let [qx, qy, qz, qw] = view.rotation;
+    if view
+        .target
+        .iter()
+        .chain(&view.rotation)
+        .any(|value| !value.is_finite())
         || !view.distance.is_finite()
         || view.distance <= 0.0
     {
         return Err(RepositoryError::Invalid);
     }
-    let magnitude = (rotation.x.mul_add(
-        rotation.x,
-        rotation.y.mul_add(
-            rotation.y,
-            rotation.z.mul_add(rotation.z, rotation.w * rotation.w),
-        ),
-    ))
-    .sqrt();
+    let magnitude = qx
+        .mul_add(qx, qy.mul_add(qy, qz.mul_add(qz, qw * qw)))
+        .sqrt();
     if !magnitude.is_finite() || magnitude <= f64::EPSILON {
         return Err(RepositoryError::Invalid);
     }
-    let projection = Projection::try_from(view.projection).map_err(|_| RepositoryError::Invalid)?;
+    let projection = view.projection.ok_or(RepositoryError::Invalid)?;
     match projection {
         Projection::Perspective
             if !view.field_of_view_degrees.is_finite()
@@ -1720,20 +1611,14 @@ fn validate_view(view: NamedView, id: String) -> Result<ViewRecord, RepositoryEr
         {
             return Err(RepositoryError::Invalid);
         }
-        Projection::Unspecified => return Err(RepositoryError::Invalid),
         _ => {}
     }
     Ok(ViewRecord {
         id,
         name: view.name,
-        target: [target.x, target.y, target.z],
-        rotation: [
-            rotation.x / magnitude,
-            rotation.y / magnitude,
-            rotation.z / magnitude,
-            rotation.w / magnitude,
-        ],
-        projection: projection.into(),
+        target: view.target,
+        rotation: view.rotation.map(|component| component / magnitude),
+        projection: projection as i32,
         distance: view.distance,
         field_of_view_degrees: view.field_of_view_degrees,
         orthographic_scale: view.orthographic_scale,
@@ -2043,7 +1928,7 @@ mod tests {
     }
 
     fn repository() -> Repository {
-        Repository::new(Arc::new(InMemoryObjectStore::default()), 8)
+        Repository::new(Arc::new(InMemoryObjectStore::default()))
     }
 
     fn rendered(glb: &'static [u8]) -> RenderedOutput {
@@ -2239,26 +2124,16 @@ mod tests {
         );
     }
 
-    fn view(id: String) -> NamedView {
-        NamedView {
+    fn view(id: String) -> ViewDraft {
+        ViewDraft {
             id,
             name: "Front".to_owned(),
-            target: Some(Vector3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            }),
-            rotation: Some(Quaternion {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-                w: 1.0,
-            }),
-            projection: Projection::Perspective.into(),
+            target: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            projection: Some(Projection::Perspective),
             distance: 10.0,
             field_of_view_degrees: 45.0,
             orthographic_scale: 1.0,
-            etag: String::new(),
         }
     }
 
@@ -2292,7 +2167,7 @@ mod tests {
     #[tokio::test]
     async fn duplicate_create_does_not_mutate_model_or_write_source() {
         let store = Arc::new(InMemoryObjectStore::default());
-        let repository = Repository::new(store.clone(), 8);
+        let repository = Repository::new(store.clone());
         let created = repository
             .create_model("part", "Part", b"first")
             .await
@@ -2320,7 +2195,7 @@ mod tests {
     #[tokio::test]
     async fn create_ignores_legacy_orphaned_source_objects() {
         let store = Arc::new(InMemoryObjectStore::default());
-        let repository = Repository::new(store.clone(), 8);
+        let repository = Repository::new(store.clone());
         let source = b"source";
         let revision = source_revision(source);
         store
@@ -2354,7 +2229,7 @@ mod tests {
     async fn edit_ignores_legacy_orphaned_source_objects() {
         for matching in [true, false] {
             let store = Arc::new(InMemoryObjectStore::default());
-            let repository = Repository::new(store.clone(), 8);
+            let repository = Repository::new(store.clone());
             let model = repository
                 .create_model("part", "Part", b"first")
                 .await
@@ -2399,10 +2274,6 @@ mod tests {
             .await
             .expect("create model");
         validate_timestamp(created.updated_at).expect("valid timestamp");
-        assert_eq!(
-            created.to_proto().updated_at,
-            Some(created.updated_at.to_proto())
-        );
         assert_eq!(
             repository
                 .edit_model(
@@ -2462,7 +2333,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persisted_timestamps_require_valid_protobuf_ranges() {
+    async fn persisted_timestamps_require_valid_ranges() {
         let repository = repository();
         let model = repository
             .create_model("part", "Part", b"source")
@@ -2532,10 +2403,6 @@ mod tests {
             successful.current_successful_facts,
             Some(rendered(b"").outputs[0].summary.facts)
         );
-        assert_eq!(
-            successful.to_proto().current_successful_facts,
-            Some(rendered(b"").outputs[0].summary.facts.to_proto())
-        );
 
         let edited = repository
             .edit_model(
@@ -2593,7 +2460,7 @@ mod tests {
     #[tokio::test]
     async fn source_edit_rejects_stale_ambiguous_absent_and_overall_noop_patches() {
         let store = Arc::new(InMemoryObjectStore::default());
-        let repository = Repository::new(store.clone(), 8);
+        let repository = Repository::new(store.clone());
         let created = repository
             .create_model("part", "Part", b"aaa same same")
             .await
@@ -2902,7 +2769,7 @@ mod tests {
     #[tokio::test]
     async fn destroy_model_hides_unpublished_model_and_retries_cleanup() {
         let store = Arc::new(FailingStore::default());
-        let repository = Repository::new(store.clone(), 8);
+        let repository = Repository::new(store.clone());
         let model = repository
             .create_model("part", "Part", b"source")
             .await
@@ -2966,7 +2833,7 @@ mod tests {
     #[tokio::test]
     async fn readiness_checks_storage_without_listing_or_reading_objects() {
         let store = Arc::new(FailingStore::default());
-        let repository = Repository::new(store.clone(), 8);
+        let repository = Repository::new(store.clone());
         store.reject_reads.store(true, Ordering::SeqCst);
         repository.ready().await.unwrap();
         store.fail_ready.store(true, Ordering::SeqCst);
@@ -3511,7 +3378,7 @@ mod tests {
     #[tokio::test]
     async fn matching_immutable_conflicts_can_complete() {
         let store = Arc::new(InMemoryObjectStore::default());
-        let repository = Repository::new(store.clone(), 8);
+        let repository = Repository::new(store.clone());
         let model = repository
             .create_model("part", "Part", b"source")
             .await
@@ -3553,7 +3420,7 @@ mod tests {
 
         for boundary_index in 0..BOUNDARY_COUNT {
             let store = Arc::new(FailingStore::default());
-            let repository = Repository::new(store.clone(), 8);
+            let repository = Repository::new(store.clone());
             let initial = repository
                 .create_model("part", "Part", b"first")
                 .await
@@ -3819,7 +3686,7 @@ mod tests {
     #[tokio::test]
     async fn projection_storage_failure_cannot_advance_current_success() {
         let store = Arc::new(FailingStore::default());
-        let repository = Repository::new(store.clone(), 8);
+        let repository = Repository::new(store.clone());
         let model = repository
             .create_model("part", "Part", b"source")
             .await
@@ -3840,7 +3707,7 @@ mod tests {
     #[tokio::test]
     async fn shaded_storage_failure_and_immutable_conflict_cannot_advance_current_success() {
         let store = Arc::new(FailingStore::default());
-        let repository = Repository::new(store.clone(), 8);
+        let repository = Repository::new(store.clone());
         let model = repository
             .create_model("part", "Part", b"source")
             .await
@@ -3898,7 +3765,7 @@ mod tests {
     async fn mismatched_immutable_conflicts_cannot_advance_metadata() {
         for mismatch_preview in [false, true] {
             let store = Arc::new(InMemoryObjectStore::default());
-            let repository = Repository::new(store.clone(), 8);
+            let repository = Repository::new(store.clone());
             let model = repository
                 .create_model("part", "Part", b"source")
                 .await
@@ -3994,7 +3861,7 @@ mod tests {
     #[tokio::test]
     async fn orphaned_stale_artifacts_cannot_attach_unrelated_facts() {
         let store = Arc::new(InMemoryObjectStore::default());
-        let repository = Repository::new(store.clone(), 8);
+        let repository = Repository::new(store.clone());
         let first = repository
             .create_model("part", "Part", b"first")
             .await
@@ -4166,7 +4033,7 @@ mod tests {
     #[tokio::test]
     async fn delete_view_keeps_default_reference_when_clearing_it_fails() {
         let store = Arc::new(FailingStore::default());
-        let repository = Repository::new(store.clone(), 8);
+        let repository = Repository::new(store.clone());
         let model = repository
             .create_model("part", "Part", b"source")
             .await
@@ -4205,7 +4072,7 @@ mod tests {
     #[tokio::test]
     async fn delete_view_failure_leaves_an_unreferenced_retryable_view() {
         let store = Arc::new(FailingStore::default());
-        let repository = Repository::new(store.clone(), 8);
+        let repository = Repository::new(store.clone());
         let model = repository
             .create_model("part", "Part", b"source")
             .await
@@ -4274,7 +4141,7 @@ mod tests {
     #[tokio::test]
     async fn reconciliation_requeues_pending_model_without_rewriting_it() {
         let store = Arc::new(FailingStore::default());
-        let repository = Repository::new(store.clone(), 8);
+        let repository = Repository::new(store.clone());
         let model = repository
             .create_model("part", "Part", b"source")
             .await
@@ -4291,7 +4158,7 @@ mod tests {
     #[tokio::test]
     async fn reconciliation_isolates_invalid_models_and_requeues_desired_revision() {
         let store = Arc::new(InMemoryObjectStore::default());
-        let repository = Repository::new(store.clone(), 8);
+        let repository = Repository::new(store.clone());
         let model = repository
             .create_model("part", "Part", b"source")
             .await
@@ -4362,7 +4229,7 @@ mod tests {
 
     #[tokio::test]
     async fn validation_rejects_a_successful_record_without_output_manifest() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 8);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let model = repository
             .create_model("part", "Part", b"source")
             .await

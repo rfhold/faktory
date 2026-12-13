@@ -4,32 +4,6 @@ ARG RUST_VERSION=1.96.0
 ARG NODE_VERSION=24.8.0
 ARG REVISION=unknown
 
-FROM node:${NODE_VERSION}-bookworm-slim AS web-dependencies
-
-ENV COREPACK_HOME=/corepack
-WORKDIR /workspace
-RUN corepack enable && corepack prepare pnpm@10.34.3 --activate
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
-COPY web/package.json web/package.json
-COPY packages/companion-kit/package.json packages/companion-kit/package.json
-COPY apps/companion-host/package.json apps/companion-host/package.json
-COPY apps/visual-renderer/package.json apps/visual-renderer/package.json
-RUN --mount=type=cache,id=faktory-pnpm,target=/pnpm/store \
-    pnpm config set store-dir /pnpm/store && pnpm install --frozen-lockfile
-
-FROM web-dependencies AS web-build
-COPY proto/gen/ts proto/gen/ts
-COPY web web
-COPY packages/companion-kit packages/companion-kit
-ARG VITE_COMPANION_ORIGIN=
-ENV VITE_COMPANION_ORIGIN=${VITE_COMPANION_ORIGIN}
-RUN pnpm --dir packages/companion-kit build && pnpm run web:build
-
-FROM web-dependencies AS companion-build
-COPY packages/companion-kit packages/companion-kit
-COPY apps/companion-host apps/companion-host
-RUN pnpm --dir packages/companion-kit build && pnpm --dir apps/companion-host build
-
 FROM node:${NODE_VERSION}-bookworm-slim AS visual-renderer-build
 
 ARG TARGETARCH
@@ -39,14 +13,9 @@ WORKDIR /workspace
 RUN case "${TARGETARCH}" in amd64) ;; *) echo "visual renderer supports only TARGETARCH=amd64" >&2; exit 1 ;; esac && \
     corepack enable && corepack prepare pnpm@10.34.3 --activate
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
-COPY web/package.json web/package.json
 COPY apps/visual-renderer/package.json apps/visual-renderer/package.json
-COPY packages/companion-kit/package.json packages/companion-kit/package.json
-COPY apps/companion-host/package.json apps/companion-host/package.json
 RUN --mount=type=cache,id=faktory-visual-pnpm,target=/pnpm/store \
     pnpm config set store-dir /pnpm/store && pnpm install --frozen-lockfile
-COPY proto/gen/ts proto/gen/ts
-COPY web/src/viewer/threeRecipe.ts web/src/viewer/threeRecipe.ts
 COPY apps/visual-renderer apps/visual-renderer
 RUN pnpm run visual-renderer:build && \
     pnpm --filter @rfhold/faktory-visual-renderer exec playwright-core install chromium && \
@@ -111,13 +80,11 @@ ENV HOME=/tmp \
     PATH=/opt/faktory/env/bin:/usr/local/bin:/usr/bin:/bin \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/opt/faktory \
-    FAKTORY_STATIC_DIR=/opt/faktory/web \
     FAKTORY_RENDER_COMMAND_JSON='["/opt/faktory/env/bin/python","-m","renderer"]'
 WORKDIR /opt/faktory
 
 COPY --from=rust-build /usr/local/bin/faktory-server /usr/local/bin/faktory-server
 COPY --from=python-build /opt/faktory/env /opt/faktory/env
-COPY --from=web-build /workspace/web/dist /opt/faktory/web
 COPY renderer /opt/faktory/renderer
 
 EXPOSE 8080
@@ -146,15 +113,3 @@ COPY --from=visual-renderer-build /ms-playwright /ms-playwright
 EXPOSE 8081
 USER 65532:65532
 ENTRYPOINT ["node", "/opt/visual-renderer/dist/index.js"]
-
-FROM node:${NODE_VERSION}-bookworm-slim AS companion-runtime
-ARG REVISION
-LABEL org.opencontainers.image.source="https://git.holdenitdown.net/rfhold/faktory" \
-      org.opencontainers.image.revision="${REVISION}"
-ENV NODE_ENV=production PORT=8082
-WORKDIR /opt/companion-host
-COPY --from=companion-build /workspace/apps/companion-host/dist /opt/companion-host/dist
-COPY --from=companion-build /workspace/apps/companion-host/package.json /opt/companion-host/package.json
-USER 65532:65532
-EXPOSE 8082
-ENTRYPOINT ["node", "/opt/companion-host/dist/server.js"]

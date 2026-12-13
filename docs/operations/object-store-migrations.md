@@ -16,7 +16,7 @@ The single server process owns migration execution. At startup, it reads the dur
 
 Migrations finish before repository validation, model enumeration, render reconciliation, API readiness, or request service. A failed migration keeps readiness false. It prevents later migrations and render work.
 
-Each migration tolerates restart at every write boundary. A migration writes its immutable completion ledger only after all mutation and verification steps succeed. Completion ledgers live at `system/migrations/{migration_id}.json`. MCP, protobuf, browser APIs, logs, and telemetry never expose migration object contents.
+Each migration tolerates restart at every write boundary. A migration writes its immutable completion ledger only after all mutation and verification steps succeed. Completion ledgers live at `system/migrations/{migration_id}.json`. MCP, logs, and telemetry never expose migration object contents.
 
 ## Permanent 0001 History
 

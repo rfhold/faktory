@@ -1,6 +1,6 @@
 [package]
 name = "faktory-server"
-description = "Faktory storage, rendering, gRPC-web, artifact, and MCP runtime"
+description = "Faktory model storage, rendering, and MCP runtime"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -17,25 +17,16 @@ aws-sdk-s3.workspace = true
 axum.workspace = true
 bytes.workspace = true
 chrono.workspace = true
-faktory-proto = { path = "../faktory-proto" }
 futures-util.workspace = true
 getrandom.workspace = true
 globset.workspace = true
 http.workspace = true
-http-body.workspace = true
-http-body-util.workspace = true
-html5ever = "0.35"
-markup5ever_rcdom = "0.35"
-cssparser = "0.35"
 roxmltree = "0.21"
-xmlparser = "0.13"
-waltr-server.workspace = true
 mcp.workspace = true
 opentelemetry.workspace = true
 opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true
 pdf-writer = "0.12.1"
-prost-types.workspace = true
 pyroscope.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
@@ -53,10 +44,6 @@ svgtypes = "0.15"
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true
-tonic.workspace = true
-tonic-web.workspace = true
-tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
@@ -67,6 +54,7 @@ zip = { version = "4.6.1", default-features = false }
 
 [dev-dependencies]
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
+tower.workspace = true
 
 [lints]
 workspace = true

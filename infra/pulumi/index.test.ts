@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, before, describe, test } from "node:test";
 import * as pulumi from "@pulumi/pulumi";
-import { cimdTrustedPrivateOrigins, companionConfiguration, requireImmutableImage, validateHttpsOrigin } from "./policy";
+import { cimdTrustedPrivateOrigins, requireImmutableImage, validateHttpsOrigin } from "./policy";
 
 interface ResourceRecord { type: string; name: string; inputs: Record<string, any>; rawInputs: Record<string, any>; }
 const resources: ResourceRecord[] = [];
@@ -76,19 +76,6 @@ after(() => {
 });
 
 describe("configuration policy", () => {
-  test("companion defaults off and requires a separate hostname and immutable digest", () => {
-    assert.equal(companionConfiguration(undefined, undefined, "app.example.test"), undefined);
-    assert.equal(resources.some(({ name }) => name.startsWith("faktory-companion-host")), false);
-    assert.equal(resource("kubernetes:core/v1:Secret", "faktory-app").inputs.stringData.FAKTORY_COMPANION_ORIGIN, undefined);
-    for (const hostname of ["app.example.test", "child.app.example.test", "example.test", "https://host.test", "*.host.test"]) {
-      assert.throws(() => companionConfiguration(hostname, `registry.test/companion@sha256:${"c".repeat(64)}`, "app.example.test"));
-    }
-    assert.throws(() => companionConfiguration("isolated.example.test", undefined, "app.example.test"));
-    assert.throws(() => companionConfiguration("isolated.example.test", "registry.test/companion:latest", "app.example.test"));
-    assert.deepEqual(companionConfiguration("isolated.example.test", `registry.test/companion@sha256:${"c".repeat(64)}`, "app.example.test"), {
-      hostname: "isolated.example.test", origin: "https://isolated.example.test", image: `registry.test/companion@sha256:${"c".repeat(64)}`,
-    });
-  });
   test("requires immutable images and credential-free HTTPS origins", () => {
     assert.equal(requireImmutableImage(`registry.test/faktory@sha256:${"b".repeat(64)}`).includes("@sha256:"), true);
     assert.throws(() => requireImmutableImage("registry.test/faktory:main"));
@@ -210,7 +197,9 @@ describe("preview declarations", () => {
     assert.equal(container.readinessProbe.httpGet.path, "/ready");
     const secret = resource("kubernetes:core/v1:Secret", "faktory-app").inputs.stringData;
     assert.equal(secret.FAKTORY_AUTH_MODE, "production");
-    assert.equal(secret.FAKTORY_STATIC_DIR, "/opt/faktory/web");
+    assert.equal(secret.FAKTORY_STATIC_DIR, undefined);
+    assert.equal(secret.FAKTORY_SESSION_TTL_SECONDS, undefined);
+    assert.equal(secret.FAKTORY_COMPANION_ORIGIN, undefined);
     assert.equal(
       secret.FAKTORY_RENDER_COMMAND_JSON,
       '["/opt/faktory/env/bin/python","-m","renderer"]',
@@ -321,12 +310,13 @@ describe("preview declarations", () => {
 
   test("declares PostgreSQL, Authentik, routing, and network policy", () => {
     assert.equal(resourceByName("faktory-database").inputs.kind, "Database");
-    const provider = resources.find((candidate) => candidate.type === "authentik:index/providerOauth2:ProviderOauth2");
-    assert.equal(provider?.inputs.clientType, "confidential");
-    assert.deepEqual(provider?.inputs.allowedRedirectUris, [
-      { matching_mode: "strict", url: "https://faktory.example.test/oidc/callback" },
+    const provider = resource("authentik:index/providerOauth2:ProviderOauth2", "faktory-browser-provider");
+    assert.equal(provider.inputs.clientId, "faktory-test");
+    assert.equal(provider.inputs.clientType, "confidential");
+    assert.deepEqual(provider.inputs.allowedRedirectUris, [
       { matching_mode: "strict", url: "https://faktory.example.test/oauth/oidc/callback" },
     ]);
+    assert.equal(resourceByName("faktory-browser-application").inputs.metaLaunchUrl, "blank://blank");
     assert.equal(resourceByName("faktory-route").inputs.kind, "HTTPRoute");
     const network = resource("kubernetes:networking.k8s.io/v1:NetworkPolicy", "faktory-network").inputs.spec;
     assert.deepEqual(network.policyTypes, ["Ingress", "Egress"]);

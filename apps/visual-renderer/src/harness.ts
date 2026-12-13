@@ -1,7 +1,7 @@
 import { Box3, type Camera, type Material, type Mesh, type Object3D, Vector3 } from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { Projection } from "../../../proto/gen/ts/faktory/v1/faktory_pb.js";
 import {
+  Projection,
   THREE_V2_RECIPE,
   applyCameraSnapshot,
   canonicalCameraSnapshot,
@@ -10,7 +10,7 @@ import {
   createRecipeScene,
   type CameraSnapshot,
   type CanonicalViewName,
-} from "../../../web/src/viewer/threeRecipe.js";
+} from "./threeRecipe.js";
 
 interface WireCamera {
   target: [number, number, number];

@@ -8,10 +8,10 @@ import {
   Quaternion,
   Vector3,
 } from "three";
-import { Projection } from "../../../proto/gen/ts/faktory/v1/faktory_pb";
 import {
   THREE_V2_RECIPE,
   CANONICAL_VIEW_NAMES,
+  Projection,
   applyCameraSnapshot,
   autoframeCameraRig,
   canonicalCameraSnapshot,
@@ -26,7 +26,7 @@ import {
   snapshotCamera,
   sourceDirectionToThree,
   type CameraSnapshot,
-} from "./threeRecipe";
+} from "../src/threeRecipe.js";
 
 const baseSnapshot: CameraSnapshot = {
   target: { x: 10, y: 20, z: 30 },

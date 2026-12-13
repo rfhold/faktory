@@ -7,10 +7,10 @@ use std::{
     time::Duration,
 };
 
+use crate::model::Projection;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::{Bytes, BytesMut};
-use faktory_proto::v1::Projection;
 use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, oneshot};

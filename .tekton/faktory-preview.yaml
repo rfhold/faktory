@@ -24,15 +24,12 @@ spec:
       value: "{{ CONTAINER_REGISTRY }}/{{ repo_owner }}/faktory"
     - name: visual-renderer-base-image
       value: "{{ CONTAINER_REGISTRY }}/{{ repo_owner }}/faktory-visual-renderer"
-    - name: companion-base-image
-      value: "{{ CONTAINER_REGISTRY }}/{{ repo_owner }}/faktory-companion-host"
   pipelineSpec:
     params:
       - { name: repo-url, type: string }
       - { name: revision, type: string }
       - { name: base-image, type: string }
       - { name: visual-renderer-base-image, type: string }
-      - { name: companion-base-image, type: string }
     workspaces:
       - name: source
       - name: git-credentials
@@ -173,62 +170,6 @@ spec:
         workspaces:
           - name: source
             workspace: source
-      - name: build-companion-amd64
-        runAfter:
-          - scan-private-material
-        retries: 1
-        taskRef:
-          name: service-build-v1
-        params:
-          - name: repository
-            value: $(params.companion-base-image)
-          - name: revision
-            value: $(params.revision)
-          - name: arch
-            value: amd64
-          - name: builder-address
-            value: tcp://{{ BUILDKIT_AMD64_ADDR }}
-          - name: context
-            value: .
-          - name: dockerfile
-            value: Dockerfile
-          - name: target
-            value: companion-runtime
-          - name: revision-arg
-            value: REVISION
-          - name: expected-user
-            value: 65532:65532
-        workspaces:
-          - name: source
-            workspace: source
-      - name: build-companion-arm64
-        runAfter:
-          - scan-private-material
-        retries: 1
-        taskRef:
-          name: service-build-v1
-        params:
-          - name: repository
-            value: $(params.companion-base-image)
-          - name: revision
-            value: $(params.revision)
-          - name: arch
-            value: arm64
-          - name: builder-address
-            value: tcp://{{ BUILDKIT_ARM64_ADDR }}
-          - name: context
-            value: .
-          - name: dockerfile
-            value: Dockerfile
-          - name: target
-            value: companion-runtime
-          - name: revision-arg
-            value: REVISION
-          - name: expected-user
-            value: 65532:65532
-        workspaces:
-          - name: source
-            workspace: source
       - name: manifest-server
         runAfter:
           - build-server-amd64
@@ -260,27 +201,10 @@ spec:
             value: 65532:65532
           - name: sources
             value: '[{"arch":"amd64","image":"$(tasks.build-visual-renderer-amd64.results.image)"}]'
-      - name: manifest-companion
-        runAfter:
-          - build-companion-amd64
-          - build-companion-arm64
-        retries: 1
-        taskRef:
-          name: service-manifest-v1
-        params:
-          - name: repository
-            value: $(params.companion-base-image)
-          - name: revision
-            value: $(params.revision)
-          - name: expected-user
-            value: 65532:65532
-          - name: sources
-            value: '[{"arch":"amd64","image":"$(tasks.build-companion-amd64.results.image)"},{"arch":"arm64","image":"$(tasks.build-companion-arm64.results.image)"}]'
       - name: deploy-preview
         runAfter:
           - manifest-server
           - manifest-visual-renderer
-          - manifest-companion
         retries: 1
         taskRef:
           name: service-pulumi-up-v1
@@ -290,7 +214,7 @@ spec:
           - name: stack
             value: preview
           - name: image-config
-            value: '{"image":"$(tasks.manifest-server.results.image)","visualRendererImage":"$(tasks.manifest-visual-renderer.results.image)","companionImage":"$(tasks.manifest-companion.results.image)"}'
+            value: '{"image":"$(tasks.manifest-server.results.image)","visualRendererImage":"$(tasks.manifest-visual-renderer.results.image)"}'
           - name: authentik-enabled
             value: 'true'
           - name: grafana-enabled

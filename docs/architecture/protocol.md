@@ -2,43 +2,31 @@
 
 ## Authority
 
-[`proto/faktory/v1/faktory.proto`](../../proto/faktory/v1/faktory.proto) is authoritative for the versioned wire schema. Committed Rust bindings live in [`crates/faktory-proto`](../../crates/faktory-proto/). Buf generates browser TypeScript descriptors under `proto/gen/ts`; the Solid app uses them with `@connectrpc/connect-web`.
+Faktory serves Streamable HTTP MCP at `/mcp`. [`access-authentication.md`](access-authentication.md) defines local access and hosted OAuth. The server also exposes `GET /health` for liveness and `GET /ready` for readiness.
 
-The repository implements the multipart protobuf, route, and model-dependency protocol behavior below. Repository state does not prove a preview or production deployment.
+The MCP facade in [`crates/faktory-server/src/mcp/`](../../crates/faktory-server/src/mcp/) defines the public tool schemas and resource results. Print links use the separate signed HTTP endpoints below.
 
 ## Service
 
-`faktory.v1.FaktoryService` provides unary `ListModels`, `GetModel`, `ListViews`, `PutView`, `DeleteView`, and `SetDefaultView`, plus server-streaming `WatchModels`. Production requires an authenticated browser session at the gRPC-web boundary. Explicit disabled mode admits the same calls without credentials. Compose exposes that mode at `http://172.16.1.40:8080` on a trusted private network; its public-base-derived absolute URLs use the same origin.
-
-MCP remains outside the protobuf service contract. The resource-first interface in [`model-projects-dependencies.md`](model-projects-dependencies.md) registers `create`, text-only `edit`, `destroy`, `execute`, and exceptional `query`. Model, project, open, file, release, view, and stored-image reads use `faktory://` resources and templates. Source files remain MCP-only except selected sanitized companion presentation. All input objects reject unknown fields; singular `source` fields remain absent.
+The resource-first interface registers `create`, text-only `edit`, `destroy`, `execute`, and exceptional `query`. Model, project, open, file, release, view, and stored-image reads use `faktory://` resources and templates. Source files remain MCP-only. All input objects reject unknown fields. The interface has no singular `source` field.
 
 Stored canonical projections use `/images/{output_id}/{style}/{projection}` resources. Projection is isometric, front, back, left, right, top, or bottom; style is technical or shaded. Technical reads accept every current-successful output. Shaded reads accept only the primary. Missing outputs or images return not found. Resource reads return one bounded 640x480 `image/png` blob and separate JSON metadata without image bytes. Metadata includes selected output identity, dimensions, desired/rendered revisions, render state, MIME type, and `stale`; shaded metadata includes recipe `three-v2`. Pending or failed desired revisions retain the last-good image.
 
 Saved views expose metadata and existing cached-image resources. A resource miss never renders. `query` action `view.render` accepts exactly `model_id` and `view_id` plus the action discriminator. It returns text, one semantic MCP PNG image block, structured metadata, and `isError: false`. Saved views render the primary only. The server rechecks successful revision and view etag before storage and return; concurrent changes fail safely. No per-output saved-view input exists.
 
-Missing resources and invalid URI targets return MCP resource-not-found errors. Corrupt or unavailable stored state returns safe protocol errors without source or object-store detail. Tool operations retain safe structured invalid-argument, not-found, conflict, unavailable, and invalid-state errors. Worker failure or saturation makes on-demand work retryable. [`storage-rendering.md`](storage-rendering.md) owns caches and render advancement. Protobuf records remain metadata-only.
+Missing resources and invalid URI targets return MCP resource-not-found errors. Corrupt or unavailable stored state returns safe protocol errors without source or object-store detail. Tool operations retain safe structured invalid-argument, not-found, conflict, unavailable, and invalid-state errors. Worker failure or saturation makes on-demand work retryable. [`storage-rendering.md`](storage-rendering.md) defines caches and render advancement.
 
-`Model.desired_source_revision` retains its protobuf name but contains the lowercase canonical project SHA-256 selected by the latest accepted project creation, project edit, or compatible model-release rollout. `current_successful_source_revision` identifies the project revision whose output manifest, artifacts, and facts remain available. They differ during a render and after a failed replacement, except that an explicit same-project rerender keeps them equal while work is pending. `render_state` describes work for the desired revision; `render_error` is empty except for a safe, bounded failure summary.
+`desired_source_revision` contains the canonical project SHA-256 for the latest accepted creation, project edit, or compatible model-release rollout. `current_successful_source_revision` identifies the revision whose output manifest, artifacts, and facts remain available. The values can differ while a replacement renders or after it fails. A rerender of the same project keeps the two revisions equal. `render_state` describes work for the desired revision. `render_error` is empty except for a safe, bounded failure summary.
 
-`Model.current_successful_facts` remains the primary output's facts for wire compatibility. The field is absent when no successful geometry exists. The schema adds `OutputRole` with `OUTPUT_ROLE_UNSPECIFIED`, `OUTPUT_ROLE_ASSEMBLY`, `OUTPUT_ROLE_PART`, and `OUTPUT_ROLE_TOOL`. A populated summary never uses `OUTPUT_ROLE_UNSPECIFIED`. `ModelOutputSummary` contains `output_id`, `role`, `primary`, and `facts`. A repeated `Model.current_successful_outputs` field contains every output in manifest order. It is empty when no successful geometry exists. Exactly one summary is primary, and its facts equal `current_successful_facts`.
-
-Migration `0002-model-dependency-cutover` deletes revisions without an output manifest. Post-cutover successful revisions always provide explicit output summaries. `Model.updated_at` retains its current mutation semantics. List, get, snapshot, and change responses carry these fields in complete `Model` records.
-
-## Watch Ordering
-
-Every successful `WatchModels` stream sends exactly one `initial_snapshot` as its first message. That snapshot is authoritative at the stream's synchronization point and replaces the client's model collection. Every later message is `model_changed` and upserts the complete included model record. Model deletion is absent from the MVP, so no deletion event exists.
-
-Clients must reject a stream whose first event is not `initial_snapshot`. Reconnection starts a new stream and replaces local state from its new snapshot; clients must not merge an old connection's pending events into the new snapshot.
+`current_successful_outputs` lists output summaries in manifest order. Each summary contains `output_id`, `role`, `primary`, and `facts`. Exactly one summary is primary. Its facts match `current_successful_facts`. Before the first success, the output list is empty and primary facts are absent.
 
 ## Named Views
 
 A named view stores an ID, display name, target XYZ, rotation quaternion XYZW, projection, camera distance, vertical field of view in degrees, orthographic scale, and opaque etag. Rotation quaternions must be finite and non-zero and are normalized by the server. Numeric camera fields must be finite and positive where applicable. Perspective views use distance and field of view; orthographic views use distance and orthographic scale.
 
-For orthographic views, `orthographic_scale` means the effective visible vertical span. The browser computes it as `(top - bottom) / zoom`. Applying a stored orthographic view resets camera zoom to `1`. Resize preserves the effective span. A perspective-to-orthographic toggle preserves the perspective footprint `2 * distance * tan(vertical_fov / 2)`. The reverse toggle derives distance from the same footprint. This bidirectional conversion prevents scale drift. A view saved by an older client can contain a scale that lost zoom information; the current client cannot reconstruct that old zoom.
+For orthographic views, `orthographic_scale` means the effective visible vertical span `(top - bottom) / zoom`. It does not encode a separate zoom value. The perspective footprint at the target is `2 * distance * tan(vertical_fov / 2)`.
 
-`PutView` creates a view when `view.id` and `expected_etag` are absent. It updates a current view when both are present and the etag matches. The server assigns opaque UUID view IDs and replacement etags; clients must not interpret them. `DeleteView` requires the current etag. A mismatch returns gRPC `ABORTED`; missing models or views return `NOT_FOUND`; invalid fields return `INVALID_ARGUMENT`.
-
-`SetDefaultView` selects an existing view for the model. Deleting the default view clears `default_view_id`. All authenticated web users share the same views and may mutate them.
+[`Model Projects and Dependencies`](model-projects-dependencies.md#resource-first-mcp-interface) documents the view actions and etag guards. The server assigns opaque view IDs and replacement etags. `view.set-default` selects a current view for the model. Removal of the default view clears `default_view_id`. Views are shared model state.
 
 ## MCP Geometry
 
@@ -73,7 +61,6 @@ The model metadata and release output index expose `instruction_outputs` in page
 
 `faktory://models/{model_id}` lists printable outputs in `print_outputs` as `{output_id, uri}` objects in manifest order.
 `print_set_uri` points to the complete ZIP or holds `null` when the list is empty.
-For sandboxed viewers, open `/print/save` in a separate tab with the same signed query as `/print`. The no-store page starts the attachment request and provides a retry link. The attachment endpoint checks the grant and current revision on every request.
 Read either resource with `resources/read` for JSON `{url, filename}`:
 
 - `faktory://models/{model_id}/revisions/{revision}/outputs/{output_id}/print`
@@ -84,30 +71,11 @@ Omit `output_id` for the complete ZIP. The server accepts only the exact current
 
 `GET /print?token=…` returns a `model/stl` or `application/zip` attachment with `Cache-Control: private, no-store`.
 Single files and ZIP entries use `{model_id}-{output_id}.stl`. The archive uses `{model_id}-print-set.zip`.
+For sandboxed viewers, open `GET /print/save` in a separate tab with the same signed query as `/print`. The no-store page verifies the signature and expiry, starts the attachment request, and provides a retry link. The attachment endpoint checks the grant and current revision on every request.
+
+The download allows two concurrent requests and limits the combined raw STL size to 128 MiB.
 Invalid or expired links return `403`. Obsolete selections return `404`. Oversize sets return `413`.
-Export failures follow the STL status codes below.
-
-## Artifact HTTP
-
-Project files, dependency source, generated guidance, requirements, locks, geometry, preview, projection, and companion content never travel in protobuf messages.
-Source reads use authorized MCP resources and bounded search results, except selected sanitized companion presentation through authenticated HTTP.
-Output summaries, facts, and `updated_at` travel in complete `Model` records.
-Projection PNGs travel only in MCP binary resources or semantic query image results, never through browser artifact URLs.
-
-`GET /artifacts/{model_id}/{revision}/companion` returns the six-field `faktory-companion-v1` JSON payload for the current-successful revision.
-It returns `404` for absence or obsolete revisions and `422` for invalid presentation with a constant safe error.
-Authenticated no-store `GET /runtime-config` returns `{"companion_origin":string|null}` from runtime environment configuration.
-[The companion specification](spec/companion.md) owns exact fields, limits, render independence, and frame transport.
-
-The server exposes `GET /artifacts/{model_id}/{revision}/outputs/{output_id}/model.glb`, `GET /artifacts/{model_id}/{revision}/outputs/{output_id}/preview.svg`, and `GET /artifacts/{model_id}/{revision}/outputs/{output_id}/model.stl`. These browser routes serve any declared current-successful output. The current routes, `GET /artifacts/{model_id}/{revision}/model.glb` and `GET /artifacts/{model_id}/{revision}/preview.svg`, remain stable aliases for the primary output. No primary STL alias, 3MF route, or MCP binary STL result exists.
-
-Production requires a browser session. Explicit disabled mode requires no credentials. Each route serves an artifact only when `revision` matches the model's current successful revision. This gate includes the retained last-good revision after a failed replacement. A model without a successful render returns `404`. A request for any other revision or an output absent from that revision also returns `404`.
-
-Successful responses use `model/gltf-binary` or `image/svg+xml` as appropriate. They use `Cache-Control: private, no-cache` and an entity tag derived from the project revision and selected output ID. Alias and output-aware routes for the primary return equivalent bytes and validators. All routes support conditional requests. GLB responses also support single-range requests.
-
-STL success returns `200` with binary `model/stl`, `Content-Disposition: attachment` with filename `{model_id}-{output_id}.stl`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-cache`, and the format-specific `"stl-v1:{revision}:{output_id}"` ETag. A matching `If-None-Match` returns `304` after cache lookup or export; STL does not implement GLB range handling. An absent model, non-current revision, or unknown output returns `404`. Export geometry rejection returns `422`, timeout returns `504`, and unavailable capacity, worker, invalid cached bytes, or storage returns `503`. A failed STL export does not change the model's render state.
-
-The model page offers a download link for the selected output and current-successful revision. Its HTML `download` filename includes the revision; the HTTP attachment filename does not. The page shows an unavailable state before the first successful render.
+Export geometry rejection returns `422`, unavailable capacity or storage returns `503`, and timeouts return `504`. A failed STL export leaves the model's render state unchanged.
 
 ## Internal Visual Renderer RPC
 

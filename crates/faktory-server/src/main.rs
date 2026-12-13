@@ -1,6 +1,6 @@
 //! Faktory server executable.
 
-use std::{env, error::Error, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{env, error::Error, net::SocketAddr, sync::Arc, time::Duration};
 
 use faktory_server::production::parse_cimd_trusted_private_origins;
 use faktory_server::{
@@ -30,8 +30,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         AppConfig {
             auth,
             public_base_url: required("FAKTORY_PUBLIC_BASE_URL")?,
-            companion_origin: optional_companion_origin(env::var("FAKTORY_COMPANION_ORIGIN"))?,
-            static_directory: env::var_os("FAKTORY_STATIC_DIR").map(PathBuf::from),
             render: RenderConfig {
                 command,
                 queue_capacity: parse("FAKTORY_RENDER_QUEUE_CAPACITY", 16)?,
@@ -40,7 +38,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 max_output_bytes: parse("FAKTORY_RENDER_MAX_OUTPUT_BYTES", 64 * 1024 * 1024)?,
             },
             visual,
-            watch_capacity: parse("FAKTORY_WATCH_CAPACITY", 128)?,
         },
     )
     .await
@@ -106,7 +103,6 @@ fn production_auth_from_env() -> Result<AuthConfig, Box<dyn Error + Send + Sync>
         oidc_issuer: required("FAKTORY_OIDC_ISSUER")?,
         oidc_client_id: required("FAKTORY_OIDC_CLIENT_ID")?,
         oidc_client_secret: Secret::new(required("FAKTORY_OIDC_CLIENT_SECRET")?)?,
-        session_ttl: Duration::from_secs(parse("FAKTORY_SESSION_TTL_SECONDS", 28_800)?),
         oauth_access_token_ttl: Duration::from_secs(parse(
             "FAKTORY_OAUTH_ACCESS_TOKEN_TTL_SECONDS",
             900,
@@ -141,16 +137,6 @@ fn normalized_base_url(mut value: String) -> String {
         value.push('/');
     }
     value
-}
-
-fn optional_companion_origin(
-    value: Result<String, env::VarError>,
-) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
-    match value {
-        Ok(value) => Ok(Some(value)),
-        Err(env::VarError::NotPresent) => Ok(None),
-        Err(_) => Err("FAKTORY_COMPANION_ORIGIN must contain valid UTF-8".into()),
-    }
 }
 
 fn parse_bool(name: &str, default: bool) -> Result<bool, Box<dyn Error + Send + Sync>> {
@@ -204,27 +190,6 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn optional_companion_origin_env_preserves_value_or_absence() {
-        assert!(
-            optional_companion_origin(Err(env::VarError::NotPresent))
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            optional_companion_origin(Ok("https://companion.example.test".into()))
-                .unwrap()
-                .as_deref(),
-            Some("https://companion.example.test")
-        );
-        assert!(
-            optional_companion_origin(Err(env::VarError::NotUnicode(std::ffi::OsString::from(
-                "invalid"
-            ))))
-            .is_err()
-        );
-    }
 
     #[test]
     fn disabled_mode_is_explicit_and_exact() {

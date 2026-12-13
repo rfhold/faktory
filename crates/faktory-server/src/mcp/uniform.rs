@@ -871,7 +871,7 @@ impl FaktoryMcp {
                         "creation and guarded update are distinct",
                     ));
                 }
-                self.repository.put_view(&input.model_id,input.view.into_proto(),input.expected_etag.as_deref()).await.map(|view| json!({"uri":format!("{}/views/{}",model_uri(&input.model_id),view.id),"view":view}))
+                self.repository.put_view(&input.model_id,input.view.into_draft(),input.expected_etag.as_deref()).await.map(|view| json!({"uri":format!("{}/views/{}",model_uri(&input.model_id),view.id),"view":view}))
             }
             ("destroy", "view.destroy") => {
                 let input: DeleteViewInput = parse(call)?;
@@ -1334,7 +1334,7 @@ mod tests {
     }
 
     async fn print_fixture() -> (FaktoryMcp, String, Bytes) {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let model = repository
             .create_model("part", "Part", b"alpha")
             .await
@@ -1587,7 +1587,6 @@ mod tests {
         let model_object = store.get(&model_key("legacy")).await.unwrap();
         let project_object = store.get(&project_key("legacy", revision)).await.unwrap();
         let inventory = store.list("").await.unwrap();
-        let mut changes = repository.subscribe();
         let arguments = [
             (
                 "edit",
@@ -1647,10 +1646,6 @@ mod tests {
             assert_eq!(retained_project.bytes, project_object.bytes);
             assert_eq!(retained_project.etag, project_object.etag);
             assert_eq!(store.list("").await.unwrap(), inventory);
-            assert!(matches!(
-                changes.try_recv(),
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-            ));
             let released = tokio::time::timeout(Duration::from_secs(1), server.renders.reserve())
                 .await
                 .unwrap()
@@ -1770,7 +1765,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn resources_discover_canonical_files_and_reject_aliases() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let model = repository
             .create_project_from_files(
                 "part",
@@ -1894,7 +1889,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn guarded_edits_are_atomic_protect_generated_text_and_support_empty_files_and_hints() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let created = repository
             .create_project_from_files(
                 "part",
@@ -2083,7 +2078,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn glb_links_and_bytes_follow_the_current_successful_revision() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let model = repository
             .create_model("part", "Part", b"alpha")
             .await
@@ -2189,7 +2184,7 @@ mod tests {
 
     #[tokio::test]
     async fn stored_images_are_binary_resources_and_query_preserves_semantic_images() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let model = repository
             .create_model("part", "Part", b"alpha")
             .await
@@ -2205,7 +2200,7 @@ mod tests {
         let view = repository
             .put_view(
                 "part",
-                named_view(String::new(), faktory_proto::v1::Projection::Perspective),
+                named_view(String::new(), crate::model::Projection::Perspective),
                 None,
             )
             .await
@@ -2265,7 +2260,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn release_resources_link_exact_immutable_source_and_errors_are_safe() {
         let store = Arc::new(InMemoryObjectStore::default());
-        let repository = Repository::new(store.clone(), 1);
+        let repository = Repository::new(store.clone());
         let model = repository
             .create_project_from_files(
                 "part",
@@ -2454,7 +2449,7 @@ mod tests {
 
     #[tokio::test]
     async fn view_creation_and_guarded_update_are_distinct_actions() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         repository
             .create_model("part", "Part", b"alpha")
             .await
@@ -2476,8 +2471,12 @@ mod tests {
             update["result"]["structuredContent"]["view"]["name"],
             "Updated"
         );
+        view["projection"] = json!("UNKNOWN");
         let update = rpc(&server,"tools/call",json!({"name":"execute","arguments":{"action":"view.update","input":{"model_id":"part","view":view,"expected_etag":saved["etag"]}}})).await;
-        assert_eq!(update["result"]["isError"], true);
+        assert_eq!(
+            update["result"]["structuredContent"]["error"]["code"],
+            "conflict"
+        );
         view["id"] = json!("missing");
         let update = rpc(&server,"tools/call",json!({"name":"execute","arguments":{"action":"view.update","input":{"model_id":"part","view":view,"expected_etag":"stale"}}})).await;
         assert_eq!(update["result"]["isError"], true);
@@ -2498,7 +2497,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::literal_string_with_formatting_args)]
     async fn simple_template_expansion_round_trips_whole_nested_reserved_paths() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let path = "nested/a#b:c%.py";
         repository
             .create_project_from_files(
@@ -2575,7 +2574,7 @@ mod tests {
         assert_eq!(historical.digest().unwrap(), revision);
         assert_eq!(historical.canonical_bytes().unwrap(), bytes);
         let store = Arc::new(InMemoryObjectStore::default());
-        let repository = Repository::new(store.clone(), 1);
+        let repository = Repository::new(store.clone());
         let dep = repository
             .create_project_from_files(
                 "dep",
@@ -2755,7 +2754,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_never_upserts_and_dispatch_rejects_old_tools_and_wrong_actions() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let model = repository
             .create_model("part", "Part", b"alpha")
             .await

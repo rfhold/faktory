@@ -4,9 +4,8 @@ import * as k8s from "@pulumi/kubernetes";
 import * as pulumi from "@pulumi/pulumi";
 import * as random from "@pulumi/random";
 import * as tls from "@pulumi/tls";
-import { BrowserApplication } from "./authentik";
-import { cimdTrustedPrivateOrigins, companionConfiguration, requireImmutableImage, validateHostname, validateHttpsOrigin, validateSegment } from "./policy";
-import { declareCompanionHost } from "./companion";
+import { OidcApplication } from "./authentik";
+import { cimdTrustedPrivateOrigins, requireImmutableImage, validateHostname, validateHttpsOrigin, validateSegment } from "./policy";
 
 const config = new pulumi.Config();
 const namespaceName = validateSegment(config.require("namespace"), "namespace");
@@ -15,7 +14,6 @@ const displayName = config.require("displayName");
 const slug = validateSegment(config.require("slug"), "slug");
 const image = requireImmutableImage(config.require("image"));
 const visualRendererImage = requireImmutableImage(config.require("visualRendererImage"));
-const companion = companionConfiguration(config.get("companionHostname"), config.get("companionImage"), hostname);
 const authentikBaseUrl = validateHttpsOrigin(config.require("authentikBaseUrl"), "authentikBaseUrl");
 const s3Endpoint = validateHttpsOrigin(config.require("s3Endpoint"), "s3Endpoint");
 const backupEndpoint = validateHttpsOrigin(config.require("backupEndpoint"), "backupEndpoint");
@@ -42,7 +40,6 @@ const visualRendererLabels = { ...labels, "app.kubernetes.io/component": "visual
 const namespace = new k8s.core.v1.Namespace("faktory-namespace", {
   metadata: { name: namespaceName, labels },
 });
-if (companion) declareCompanionHost(companion, namespace.metadata.name, labels, publicUrl);
 
 const artifactsBucket = new k8s.apiextensions.CustomResource("faktory-artifacts-bucket", {
   apiVersion: "objectbucket.io/v1alpha1",
@@ -136,15 +133,11 @@ const signingKey = new authentik.CertificateKeyPair("faktory-oidc-signing-keypai
 const scopeMappings = ["openid", "profile", "email"].map((scope) =>
   authentik.getPropertyMappingProviderScopeOutput({ managed: `goauthentik.io/providers/oauth2/scope-${scope}` }),
 );
-const browserApp = new BrowserApplication("faktory-browser", {
+const oidcApp = new OidcApplication("faktory-browser", {
   displayName,
   slug,
   issuerBaseUrl: authentikBaseUrl,
-  redirectUris: [
-    `${publicUrl}/oidc/callback`,
-    `${publicUrl}/oauth/oidc/callback`,
-  ],
-  launchUrl: publicUrl,
+  redirectUri: `${publicUrl}/oauth/oidc/callback`,
   signingKeyId: signingKey.id,
   propertyMappings: scopeMappings.map((mapping) => mapping.id),
 });
@@ -242,11 +235,9 @@ const appSecret = new k8s.core.v1.Secret("faktory-app", {
     FAKTORY_AUTH_MODE: "production",
     FAKTORY_DATABASE_URL: databaseUrl,
     FAKTORY_PUBLIC_BASE_URL: publicUrl,
-    ...(companion ? { FAKTORY_COMPANION_ORIGIN: companion.origin } : {}),
-    FAKTORY_OIDC_ISSUER: browserApp.issuer,
-    FAKTORY_OIDC_CLIENT_ID: browserApp.clientId,
-    FAKTORY_OIDC_CLIENT_SECRET: browserApp.clientSecret,
-    FAKTORY_SESSION_TTL_SECONDS: "28800",
+    FAKTORY_OIDC_ISSUER: oidcApp.issuer,
+    FAKTORY_OIDC_CLIENT_ID: oidcApp.clientId,
+    FAKTORY_OIDC_CLIENT_SECRET: oidcApp.clientSecret,
     FAKTORY_OAUTH_ACCESS_TOKEN_TTL_SECONDS: "900",
     FAKTORY_OAUTH_REFRESH_TOKEN_TTL_SECONDS: "86400",
     FAKTORY_OAUTH_REFRESH_FAMILY_TTL_SECONDS: "2592000",
@@ -270,9 +261,8 @@ const appSecret = new k8s.core.v1.Secret("faktory-app", {
     FAKTORY_VISUAL_RENDERER_URL: `http://visual-renderer.${namespaceName}.svc.cluster.local:8081`,
     FAKTORY_VISUAL_RENDER_TIMEOUT_SECONDS: "70",
     FAKTORY_RENDER_COMMAND_JSON: '["/opt/faktory/env/bin/python","-m","renderer"]',
-    FAKTORY_STATIC_DIR: "/opt/faktory/web",
   },
-}, { dependsOn: [database, browserApp, artifactsBucket] });
+}, { dependsOn: [database, oidcApp, artifactsBucket] });
 
 new k8s.apps.v1.Deployment("faktory", {
   metadata: {

@@ -661,30 +661,21 @@ struct ViewInput {
 }
 
 impl ViewInput {
-    fn into_proto(self) -> faktory_proto::v1::NamedView {
-        faktory_proto::v1::NamedView {
+    fn into_draft(self) -> crate::model::ViewDraft {
+        let projection = match self.projection.as_str() {
+            "PERSPECTIVE" => Some(crate::model::Projection::Perspective),
+            "ORTHOGRAPHIC" => Some(crate::model::Projection::Orthographic),
+            _ => None,
+        };
+        crate::model::ViewDraft {
             id: self.id,
             name: self.name,
-            target: Some(faktory_proto::v1::Vector3 {
-                x: self.target[0],
-                y: self.target[1],
-                z: self.target[2],
-            }),
-            rotation: Some(faktory_proto::v1::Quaternion {
-                x: self.rotation[0],
-                y: self.rotation[1],
-                z: self.rotation[2],
-                w: self.rotation[3],
-            }),
-            projection: match self.projection.as_str() {
-                "PERSPECTIVE" => faktory_proto::v1::Projection::Perspective.into(),
-                "ORTHOGRAPHIC" => faktory_proto::v1::Projection::Orthographic.into(),
-                _ => faktory_proto::v1::Projection::Unspecified.into(),
-            },
+            target: self.target,
+            rotation: self.rotation,
+            projection,
             distance: self.distance,
             field_of_view_degrees: self.field_of_view_degrees,
             orthographic_scale: self.orthographic_scale,
-            etag: String::new(),
         }
     }
 }
@@ -932,6 +923,7 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::*;
+    use crate::model::{Projection, ViewDraft};
     use crate::{
         model::{
             GeometryFactsRecord, GeometrySizeRecord, ModelOutputSummaryRecord, OutputManifest,
@@ -943,7 +935,6 @@ mod tests {
         storage::{InMemoryObjectStore, ObjectStore, PutCondition, StorageError, StoredObject},
         visual::{VisualRenderResult, VisualRenderer},
     };
-    use faktory_proto::v1::{NamedView, Projection, Quaternion, Vector3};
 
     #[derive(Debug)]
     struct BlockingCommittedPut {
@@ -1109,26 +1100,16 @@ mod tests {
         }
     }
 
-    pub(super) fn named_view(id: String, projection: Projection) -> NamedView {
-        NamedView {
+    pub(super) fn named_view(id: String, projection: Projection) -> ViewDraft {
+        ViewDraft {
             id,
             name: "Saved camera".to_owned(),
-            target: Some(Vector3 {
-                x: 1.0,
-                y: 2.0,
-                z: 3.0,
-            }),
-            rotation: Some(Quaternion {
-                x: 0.1,
-                y: 0.2,
-                z: 0.3,
-                w: 0.9,
-            }),
-            projection: projection.into(),
+            target: [1.0, 2.0, 3.0],
+            rotation: [0.1, 0.2, 0.3, 0.9],
+            projection: Some(projection),
             distance: 12.0,
             field_of_view_degrees: 55.0,
             orthographic_scale: 7.0,
-            etag: String::new(),
         }
     }
 
@@ -1199,7 +1180,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_get_returns_complete_canonical_project_with_matching_desired_revision() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let files = vec![
             ProjectFile {
                 path: "main.py".to_owned(),
@@ -1255,7 +1236,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_get_returns_desired_project_instead_of_current_successful_project() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let created = repository
             .create_model("part", "Part", b"old source")
             .await
@@ -1309,7 +1290,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_inspect_returns_one_semantic_png_with_fresh_metadata() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let created = repository
             .create_model("part", "Part", b"source")
             .await
@@ -1371,7 +1352,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn shaded_model_inspect_returns_stored_semantic_image_and_legacy_is_safe() {
         let store = Arc::new(InMemoryObjectStore::default());
-        let repository = Repository::new(store.clone(), 1);
+        let repository = Repository::new(store.clone());
         let created = repository
             .create_model("part", "Part", b"source")
             .await
@@ -1451,7 +1432,7 @@ mod tests {
             RepositoryError::NotFound
         );
 
-        let corrupt_repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let corrupt_repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let corrupt = corrupt_repository
             .create_model("corrupt", "Corrupt", b"source")
             .await
@@ -1478,7 +1459,7 @@ mod tests {
 
     #[tokio::test]
     async fn view_inspect_converts_exact_camera_then_caches_the_result() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let created = repository
             .create_model("part", "Part", b"source")
             .await
@@ -1544,7 +1525,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn view_inspect_rejects_view_races_and_corrupt_cache() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let created = repository
             .create_model("part", "Part", b"source")
             .await
@@ -1699,7 +1680,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_inspect_returns_last_good_with_warning_when_stale() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let created = repository
             .create_model("part", "Part", b"first")
             .await
@@ -1759,7 +1740,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_inspect_safely_errors_without_a_successful_image() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         repository
             .create_model("part", "Part", b"source")
             .await
@@ -1780,7 +1761,7 @@ mod tests {
         assert_eq!(output["content"].as_array().unwrap().len(), 1);
 
         let store = Arc::new(InMemoryObjectStore::default());
-        let legacy_repository = Repository::new(store.clone(), 1);
+        let legacy_repository = Repository::new(store.clone());
         let rendered = legacy_repository
             .create_model("legacy", "Legacy", b"source")
             .await
@@ -1818,7 +1799,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_inspect_selects_secondary_technical_output_and_rejects_shaded() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let model = repository
             .create_model("bundle", "Bundle", b"source")
             .await
@@ -1903,7 +1884,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_inspect_maps_corrupt_projection_to_safe_invalid_state() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let model = repository
             .create_model("corrupt", "Corrupt", b"source")
             .await
@@ -1938,7 +1919,7 @@ mod tests {
     #[tokio::test]
     async fn model_get_pairs_loaded_metadata_with_its_immutable_project_during_edit() {
         let store = Arc::new(BlockingFirstProjectGet::new());
-        let repository = Repository::new(store.clone(), 1);
+        let repository = Repository::new(store.clone());
         let created = repository
             .create_model("part", "Part", b"old source")
             .await
@@ -1993,7 +1974,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_list_serialization_remains_metadata_only() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         repository
             .create_model("part", "Part", b"private source")
             .await
@@ -2013,7 +1994,7 @@ mod tests {
     #[tokio::test]
     async fn model_get_maps_corrupt_project_to_safe_invalid_state() {
         let store = Arc::new(InMemoryObjectStore::default());
-        let repository = Repository::new(store.clone(), 1);
+        let repository = Repository::new(store.clone());
         let created = repository
             .create_model("part", "Part", b"valid source")
             .await
@@ -2044,7 +2025,7 @@ mod tests {
     #[tokio::test]
     async fn model_get_distinguishes_missing_model_from_missing_desired_project() {
         let store = Arc::new(InMemoryObjectStore::default());
-        let repository = Repository::new(store.clone(), 1);
+        let repository = Repository::new(store.clone());
 
         let absent = get_model_with_project(&repository, "absent")
             .await
@@ -2190,7 +2171,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn project_edit_is_transactional_and_protects_generated_agents_sections() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let created = repository
             .create_project_from_files(
                 "part",
@@ -2320,7 +2301,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp directory");
         let marker = directory.path().join("renders");
         let script = format!("printf x >> '{}'; exit 1", marker.display());
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let created = repository
             .create_project_from_files(
                 "part",
@@ -2474,7 +2455,7 @@ mod tests {
 
     #[tokio::test]
     async fn name_only_edit_does_not_wait_for_render_capacity() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let created = repository
             .create_model("part", "Part", b"source")
             .await
@@ -2518,7 +2499,7 @@ mod tests {
     #[tokio::test]
     async fn text_edit_rechecks_revision_after_concurrent_project_read() {
         let store = Arc::new(BlockingFirstProjectGet::new());
-        let repository = Repository::new(store.clone(), 1);
+        let repository = Repository::new(store.clone());
         let created = repository
             .create_model("part", "Part", b"alpha")
             .await
@@ -2564,7 +2545,7 @@ mod tests {
         let script = format!("printf rendered >> '{}'; exit 1", marker.display());
         let store = Arc::new(BlockingCommittedPut::new());
         store.block_model_put.store(false, Ordering::SeqCst);
-        let repository = Repository::new(store.clone(), 1);
+        let repository = Repository::new(store.clone());
         let created = repository
             .create_model("part", "Part", b"alpha")
             .await
@@ -2616,7 +2597,7 @@ mod tests {
         let marker = directory.path().join("rendered");
         let script = format!("printf rendered > '{}'; exit 1", marker.display());
         let store = Arc::new(BlockingCommittedPut::new());
-        let repository = Repository::new(store.clone(), 1);
+        let repository = Repository::new(store.clone());
         let queue = RenderQueue::start(
             repository.clone(),
             RenderConfig {

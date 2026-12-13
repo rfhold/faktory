@@ -81,7 +81,6 @@ class VisualRendererPipelineTest(unittest.TestCase):
                 self.assertIn(override["pipelineTaskName"], graph)
             text = (ROOT / f"faktory-{environment}.yaml").read_text()
             self.assertNotIn("verify-visual-renderer.mjs", text)
-            self.assertNotIn("verify-companion.mjs", text)
         self.assertNotIn("--no-" + "sandbox", self.verifier)
 
     def test_native_verifier_renders_colored_canonical_response(self):
@@ -101,73 +100,24 @@ class VisualRendererPipelineTest(unittest.TestCase):
                                  "platforms": ["amd64"], "user": "65532:65532"})
 
 
-class CompanionDigestBindingTest(unittest.TestCase):
-    def test_preview_threads_both_build_digests_to_manifest(self):
+class ReleasePromotionTest(unittest.TestCase):
+    def test_server_build_digests_feed_the_manifest(self):
         graph = tasks("preview")
-        manifest = graph["manifest-companion"]
+        manifest = graph["manifest-server"]
         self.assertEqual(manifest["taskRef"]["name"], "service-manifest-v1")
         self.assertEqual(json.loads(params(manifest)["sources"]), [
-            {"arch": arch, "image": f"$(tasks.build-companion-{arch}.results.image)"}
+            {"arch": arch, "image": f"$(tasks.build-server-{arch}.results.image)"}
             for arch in ("amd64", "arm64")])
-        self.assertEqual(manifest["runAfter"], ["build-companion-amd64", "build-companion-arm64"])
-        image_config = json.loads(params(graph["deploy-preview"])["image-config"])
-        self.assertEqual(image_config["companionImage"], "$(tasks.manifest-companion.results.image)")
-
-    def test_companion_builds_are_native_and_credential_free(self):
-        graph = tasks("preview")
-        for arch in ("amd64", "arm64"):
-            build = graph[f"build-companion-{arch}"]
-            self.assertEqual(build["taskRef"]["name"], "service-build-v1")
-            self.assertEqual(build["runAfter"], ["scan-private-material"])
-            values = params(build)
-            self.assertEqual(values["target"], "companion-runtime")
-            self.assertEqual(values["arch"], arch)
-            self.assertEqual(values["builder-address"], "tcp://{{ BUILDKIT_" + arch.upper() + "_ADDR }}")
-            self.assertEqual(values["revision"], "$(params.revision)")
-            self.assertEqual(values["expected-user"], "65532:65532")
-            self.assertEqual(build["workspaces"], [{"name": "source", "workspace": "source"}])
-
-    def test_release_promotes_shared_image_set_without_retesting(self):
-        graph = tasks("release")
-        self.assertNotIn("select-companion-release", graph)
-        self.assertNotIn("verify-companion-release", graph)
-        promotion = graph["promote-release"]
-        self.assertEqual(promotion["taskRef"]["name"], "service-promote-v1")
-        self.assertEqual(promotion["runAfter"], ["validate-release", "scan-private-material"])
-        companion = next(entry for entry in json.loads(params(promotion)["images"])
-                         if entry["key"] == "companionImage")
-        self.assertEqual(companion["platforms"], ["amd64", "arm64"])
-        self.assertEqual(companion["user"], "65532:65532")
-        self.assertEqual(params(graph["deploy-production"])["image-config"], "$(tasks.promote-release.results.images)")
-
-
-class ReleasePromotionTest(unittest.TestCase):
-    def test_companion_manifest_gates_deployment(self):
-        graph = tasks("preview")
-        self.assertIn("manifest-companion", graph["deploy-preview"]["runAfter"])
-        self.assertNotIn("build-arg:VITE_COMPANION_ORIGIN", (ROOT / "faktory-preview.yaml").read_text())
-
-    def test_companion_packaging_is_static_and_credential_free(self):
-        dockerfile = (ROOT.parent / "Dockerfile").read_text()
-        runtime = dockerfile.split("AS companion-runtime\n", 1)[1]
-        self.assertIn("USER 65532:65532", runtime)
-        self.assertIn('"/opt/companion-host/dist/server.js"', runtime)
-        self.assertNotRegex(runtime, r"FAKTORY_S3|FAKTORY_DATABASE|OIDC|--from=rust-build|--from=python-build")
-        compose = (ROOT.parent / "compose.yaml").read_text()
-        host = compose.split("  companion-host:\n", 1)[1].split("  faktory:\n", 1)[0]
-        self.assertIn("COMPANION_PARENT_ORIGINS: http://172.16.1.40:8080", host)
-        self.assertIn('"0.0.0.0:8082:8082"', host)
-        self.assertIn("read_only: true", host)
-        self.assertNotRegex(host, r"FAKTORY_S3|FAKTORY_DATABASE|OIDC|secret|volumes:")
+        self.assertEqual(manifest["runAfter"], ["build-server-amd64", "build-server-arm64"])
 
     def test_release_graph_preserves_gates_without_building(self):
         text = (ROOT / "faktory-release.yaml").read_text()
         self.assertIn("secretName: faktory-release-trusted-signers", text)
         for gate in ("git verify-tag", "git cat-file -t", "git merge-base --is-ancestor",
-                     "tag does not resolve to the webhook revision", "cargo_version", "web_version",
+                     "tag does not resolve to the webhook revision", "cargo_version",
                      "gitleaks dir --config .gitleaks.toml"):
             self.assertIn(gate, text)
-        for removed in ("buildctl", "BUILDKIT", "service-build-v1", "service-manifest-v1", ":sha-", ":preview-"):
+        for removed in ("buildctl", "BUILDKIT", "service-build-v1", "service-manifest-v1", ":sha-", ":preview-", "web/package.json"):
             self.assertNotIn(removed, text)
         self.assertNotIn(":latest", text.replace("cr.holdenitdown.net/rfhold/general-ci:latest", ""))
         self.assertEqual(set(tasks("release")), {"fetch-repository", "validate-release", "scan-private-material",
@@ -178,13 +128,16 @@ class ReleasePromotionTest(unittest.TestCase):
         promotions = [task for task in graph.values() if task.get("taskRef", {}).get("name") == "service-promote-v1"]
         self.assertEqual(len(promotions), 1)
         promotion = promotions[0]
+        self.assertEqual(promotion["runAfter"], ["validate-release", "scan-private-material"])
         self.assertNotIn("taskSpec", promotion)
         values = params(promotion)
         self.assertEqual(set(values), {"revision", "version", "images"})
         self.assertEqual(values["revision"], "$(params.revision)")
         self.assertEqual(values["version"], "$(tasks.validate-release.results.tag)")
-        self.assertEqual([entry["key"] for entry in json.loads(values["images"])],
-                         ["image", "visualRendererImage", "companionImage"])
+        images = json.loads(values["images"])
+        self.assertEqual([entry["key"] for entry in images], ["image", "visualRendererImage"])
+        self.assertEqual(images[0], {"key": "image", "repository": "$(params.base-image)",
+                                     "platforms": ["amd64", "arm64"], "user": "65532:65532"})
 
     def test_security_scan_pin_is_preserved(self):
         for environment in ("preview", "release"):
@@ -203,15 +156,18 @@ class ReleasePromotionTest(unittest.TestCase):
             self.assertEqual(values["openbao-enabled"], "false")
             self.assertEqual(deploy["workspaces"], [{"name": "source", "workspace": "source"}])
         graph = tasks("preview")
+        self.assertEqual(graph["deploy-preview"]["runAfter"], ["manifest-server", "manifest-visual-renderer"])
         images = json.loads(params(graph["deploy-preview"])["image-config"])
         self.assertEqual(images, {"image": "$(tasks.manifest-server.results.image)",
-                                  "visualRendererImage": "$(tasks.manifest-visual-renderer.results.image)",
-                                  "companionImage": "$(tasks.manifest-companion.results.image)"})
+                                  "visualRendererImage": "$(tasks.manifest-visual-renderer.results.image)"})
+        deploy = tasks("release")["deploy-production"]
+        self.assertEqual(deploy["runAfter"], ["promote-release"])
+        self.assertEqual(params(deploy)["image-config"], "$(tasks.promote-release.results.images)")
 
-    def test_all_five_builds_are_independently_eligible(self):
+    def test_all_three_builds_are_independently_eligible(self):
         builds = [task for task in tasks("preview").values()
                   if task.get("taskRef", {}).get("name") == "service-build-v1"]
-        self.assertEqual(len(builds), 5)
+        self.assertEqual(len(builds), 3)
         for build in builds:
             self.assertEqual(build["runAfter"], ["scan-private-material"])
             self.assertNotIn("matrix", build)

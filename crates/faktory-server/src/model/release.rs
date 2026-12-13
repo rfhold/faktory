@@ -857,7 +857,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn publication_failure_fixture() -> (Arc<FailPutOnceStore>, String, String) {
         let store = Arc::new(FailPutOnceStore::default());
-        let repository = Repository::new(store.clone(), 1);
+        let repository = Repository::new(store.clone());
         let provider = repository
             .create_project_from_files(
                 "failure-provider",
@@ -973,7 +973,7 @@ mod tests {
                 _ => unreachable!(),
             };
             store.arm(failure_key);
-            let repository = Repository::new(store.clone(), 1);
+            let repository = Repository::new(store.clone());
             assert_eq!(
                 repository
                     .publish_model_release(
@@ -986,7 +986,7 @@ mod tests {
                 "boundary {boundary}"
             );
 
-            let restarted = Repository::new(store.clone(), 1);
+            let restarted = Repository::new(store.clone());
             let recovered = restarted
                 .publish_model_release(
                     "failure-provider",
@@ -1151,7 +1151,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn same_major_rollout_updates_exact_lock_and_major_adoption_is_explicit() {
-        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()), 1);
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let provider = repository
             .create_project_from_files(
                 "provider",

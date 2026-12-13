@@ -2,22 +2,22 @@ import * as authentik from "@pulumi/authentik";
 import * as pulumi from "@pulumi/pulumi";
 import * as random from "@pulumi/random";
 
-export interface BrowserApplicationArgs {
+export interface OidcApplicationArgs {
   displayName: string;
   slug: string;
   issuerBaseUrl: string;
-  redirectUris: string[];
-  launchUrl: string;
+  redirectUri: string;
   signingKeyId: pulumi.Input<string>;
   propertyMappings: pulumi.Input<pulumi.Input<string>[]>;
 }
 
-export class BrowserApplication extends pulumi.ComponentResource {
+export class OidcApplication extends pulumi.ComponentResource {
   readonly clientId: pulumi.Output<string>;
   readonly clientSecret: pulumi.Output<string>;
   readonly issuer: pulumi.Output<string>;
 
-  constructor(name: string, args: BrowserApplicationArgs, opts?: pulumi.ComponentResourceOptions) {
+  constructor(name: string, args: OidcApplicationArgs, opts?: pulumi.ComponentResourceOptions) {
+    // Keep the existing component token so Pulumi retains the provider and credentials.
     super("faktory:authentik:BrowserApplication", name, args, opts);
     const authorizationFlow = authentik.getFlowOutput({ slug: "default-provider-authorization-implicit-consent" }, { parent: this });
     const invalidationFlow = authentik.getFlowOutput({ slug: "default-provider-invalidation-flow" }, { parent: this });
@@ -29,7 +29,7 @@ export class BrowserApplication extends pulumi.ComponentResource {
       clientType: "confidential",
       authorizationFlow: authorizationFlow.id,
       invalidationFlow: invalidationFlow.id,
-      allowedRedirectUris: args.redirectUris.map((url) => ({ matching_mode: "strict", url })),
+      allowedRedirectUris: [{ matching_mode: "strict", url: args.redirectUri }],
       accessTokenValidity: "minutes=10",
       refreshTokenValidity: "days=30",
       signingKey: args.signingKeyId,
@@ -39,7 +39,7 @@ export class BrowserApplication extends pulumi.ComponentResource {
       name: args.displayName,
       slug: args.slug,
       protocolProvider: provider.providerOauth2Id.apply((id) => Number.parseInt(id, 10)),
-      metaLaunchUrl: args.launchUrl,
+      metaLaunchUrl: "blank://blank",
     }, { parent: this });
     this.clientId = pulumi.output(args.slug);
     this.clientSecret = secret.result;
