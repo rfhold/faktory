@@ -240,6 +240,10 @@ describe("preview declarations", () => {
     assert.equal(pod.securityContext.runAsUser, 65532);
     assert.equal(pod.securityContext.runAsGroup, 65532);
     assert.equal(pod.securityContext.seccompProfile.type, "Unconfined");
+    assert.deepEqual(
+      pod.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms,
+      [{ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "NotIn", values: ["jupiter"] }] }],
+    );
     const container = pod.containers[0];
     assert.equal(container.image, `registry.example.test/faktory-visual-renderer@sha256:${"b".repeat(64)}`);
     assert.equal(container.securityContext.runAsNonRoot, true);

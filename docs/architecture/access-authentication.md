@@ -41,7 +41,7 @@ For each job, the worker holds the GLB in memory behind a random loopback-only h
 
 Chromium retains its own sandbox. The launch config enables `chromiumSandbox` and does not pass `--no-sandbox`. The worker pod alone uses outer seccomp `Unconfined`. Kubernetes `RuntimeDefault` and a narrower tested profile deny syscalls or `chroot` that Chromium needs for its sandbox. This exception does not disable the Chromium sandbox and does not apply to the Faktory server pod, which retains `RuntimeDefault`.
 
-The worker runs as non-root UID and GID 65532. Its pod disables service-account token mounts, prevents privilege escalation, drops all capabilities, uses a read-only root filesystem, and mounts a 256 MiB memory-backed `/tmp`. The declaration starts one replica on AMD64. Native ARM64 worker behavior remains unknown and unsupported.
+The worker runs as non-root UID and GID 65532. Its pod disables service-account token mounts, prevents privilege escalation, drops all capabilities, uses a read-only root filesystem, and mounts a 256 MiB memory-backed `/tmp`. The declaration starts one replica on AMD64. It excludes the Debian node `jupiter`, where the default containerd AppArmor profile denies the `userns_create` operation that the Chromium sandbox needs. Native ARM64 worker behavior remains unknown and unsupported.
 
 ## Data Safety
 

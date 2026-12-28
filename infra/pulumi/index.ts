@@ -191,6 +191,16 @@ const visualRendererDeployment = new k8s.apps.v1.Deployment("faktory-visual-rend
       spec: {
         automountServiceAccountToken: false,
         nodeSelector: { "kubernetes.io/arch": "amd64" },
+        // Debian's AppArmor denies the user namespaces Chromium's sandbox needs.
+        affinity: {
+          nodeAffinity: {
+            requiredDuringSchedulingIgnoredDuringExecution: {
+              nodeSelectorTerms: [{
+                matchExpressions: [{ key: "kubernetes.io/hostname", operator: "NotIn", values: ["jupiter"] }],
+              }],
+            },
+          },
+        },
         securityContext: {
           runAsNonRoot: true,
           runAsUser: 65532,
