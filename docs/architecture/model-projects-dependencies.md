@@ -116,15 +116,25 @@ Read one exact file with MCP resources/read URI faktory://models/fasteners/revis
 <normalized user hints>
 ```
 
+## Drafts
+
+A draft is an unsaved project bundle in server memory. `draft.change` applies renames, files, edits, and deletions as one change, then builds the result. `draft.save` stores the bundle as one revision and schedules the ordinary render. A draft never creates a stored revision, and a restart discards it.
+
+The server keeps drafts for 16 models, 24 steps per model, and 96 MiB of step geometry and pictures. It discards the oldest kept bytes first. `/work` returns the draft files and steps. `faktory://work` lists models with recent work.
+
+A build runs the renderer's `inspect` command in the shared render slots. The command returns geometry facts, looks, and measurements. After a failure it returns the exception, project line, nearby source, and printed output. Those details go only to authorized MCP callers. They never enter logs or stored records, and `render_error` keeps its safe summary.
+
+`request.create` stores a change request from a person. `/open` lists the open requests, and `request.finish` records the answer. [Storage and Rendering](storage-rendering.md#object-layout) defines the key.
+
 ## Resource-First MCP Interface
 
-Faktory registers exactly five tools: `create`, `edit`, `destroy`, `execute`, and `query`. Ordinary reads are resources, not query actions. `resources/list` discovers `faktory://models`; `resources/templates/list` discovers the model, project, file, release, view, and image templates. Collections link canonical item URIs. Public static Skills remain readable under `skill://` and discoverable through the Skills extension.
+Faktory registers one named tool for each action, such as `draft.change` and `model.look`. The grouped tools `create`, `destroy`, `execute`, and `query` accept the same actions. `edit` changes saved text. Ordinary reads are resources, not query actions. `resources/list` discovers `faktory://models`; `resources/templates/list` discovers the model, project, file, release, view, and image templates. Collections link canonical item URIs. Public static Skills remain readable under `skill://` and discoverable through the Skills extension.
 
 Under `faktory://models/{model_id}`, the item returns model metadata and collection links. `/project` returns the complete desired canonical project. `/open` returns metadata, actual revision, entrypoint, requirements, locks, full generated AGENTS.md, and file hashes with immutable links, without other bodies. `/files` returns the file index and exact immutable and desired edit URIs. `/files/{path}` reads desired text; `/revisions/{revision}/files/{path}` reads exact immutable text. `/hints` reads just the editable user Hints body. Text resources carry revision metadata. Paths use canonical uppercase percent encoding for all bytes except unreserved characters, including encoded path separators. Follow links; aliases, traversal, unknown targets, and arbitrary schemes are rejected.
 
 `/releases` links immutable release items; `/releases/{version}` returns release metadata, exact closure, namespace, and file hashes with immutable source links. `/views` links saved-view metadata and image resources; `/views/{view_id}` returns the exact saved camera and etag. `/views/{view_id}/image` reads an existing cached image only. `/images/{output_id}/{style}/{projection}` reads an existing last-successful technical or shaded projection. Image resources use binary `image/png` blobs and separate JSON metadata, not text-encoded image fields. Resource reads never invoke the visual renderer. Missing images return not found. Desired/rendered revision and staleness remain distinct.
 
-Create, destroy, execute, and query accept exactly `{action, input}`. They take a required `action` discriminator in `domain.operation` form, with action-specific arguments inside a required `input` object. Every input object rejects unknown fields.
+A named tool takes its fields directly. The grouped create, destroy, execute, and query tools accept exactly `{action, input}`. They take a required `action` discriminator in `domain.operation` form, with action-specific arguments inside a required `input` object. Every input object rejects unknown fields.
 
 ```json
 {"action":"file.create","input":{"model_id":"part","expected_revision":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","path":"lib/part.py","content":"value = 1"}}

@@ -8,7 +8,7 @@ The MCP facade in [`crates/faktory-server/src/mcp/`](../../crates/faktory-server
 
 ## Service
 
-The resource-first interface registers `create`, text-only `edit`, `destroy`, `execute`, and exceptional `query`. Model, project, open, file, release, view, and stored-image reads use `faktory://` resources and templates. Source files remain MCP-only. All input objects reject unknown fields. The interface has no singular `source` field.
+The interface registers one named tool per action, the grouped tools `create`, `destroy`, `execute`, and `query`, and text-only `edit`. Model, project, open, file, release, view, and stored-image reads use `faktory://` resources and templates. Source files remain MCP-only. All input objects reject unknown fields. The interface has no singular `source` field.
 
 Stored canonical projections use `/images/{output_id}/{style}/{projection}` resources. Projection is isometric, front, back, left, right, top, or bottom; style is technical or shaded. Technical reads accept every current-successful output. Shaded reads accept only the primary. Missing outputs or images return not found. Resource reads return one bounded 640x480 `image/png` blob and separate JSON metadata without image bytes. Metadata includes selected output identity, dimensions, desired/rendered revisions, render state, MIME type, and `stale`; shaded metadata includes recipe `three-v2`. Pending or failed desired revisions retain the last-good image.
 
@@ -19,6 +19,14 @@ Missing resources and invalid URI targets return MCP resource-not-found errors. 
 `desired_source_revision` contains the canonical project SHA-256 for the latest accepted creation, project edit, or compatible model-release rollout. `current_successful_source_revision` identifies the revision whose output manifest, artifacts, and facts remain available. The values can differ while a replacement renders or after it fails. A rerender of the same project keeps the two revisions equal. `render_state` describes work for the desired revision. `render_error` is empty except for a safe, bounded failure summary.
 
 `current_successful_outputs` lists output summaries in manifest order. Each summary contains `output_id`, `role`, `primary`, and `facts`. Exactly one summary is primary. Its facts match `current_successful_facts`. Before the first success, the output list is empty and primary facts are absent.
+
+## Live Events
+
+The server advertises MCP events with push delivery. `faktory.changed` covers every change. `model.changed`, `work.changed`, and `request.changed` cover one kind. An optional `model_id` argument limits the stream.
+
+Each payload contains `kind`, `model_id`, and a resource `uri`, with `state`, `revision`, `step`, or `note` when they apply. Notices contain no project source.
+
+The server keeps 512 recent notices in memory. A client can resume from its last cursor. A truncated start means that the client missed notices and must read the resources again. A stream lasts five minutes, sends a heartbeat every 15 seconds, and shares a limit of 32 streams.
 
 ## Named Views
 

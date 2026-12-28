@@ -25,6 +25,7 @@ models/{model_id}/revisions/{project_sha256}/outputs/{primary_output_id}/renders
 models/{model_id}/views/{view_id}.json
 models/{model_id}/releases/{version}/release.json
 models/{model_id}/releases/index.json
+requests/{model_id}.json
 system/model-release-rollouts/{model_id}/{version}/{release_sha256}.json
 system/migrations/{migration_id}.json
 ```
@@ -47,6 +48,8 @@ Migration `0002-model-dependency-cutover` removes all prior revisions and fixed-
 Model and view creation and all immutable writes retain the object store's atomic `If-None-Match: *` request. A repeated immutable write accepts identical bytes and rejects conflicting bytes. For matched mutable `model.json` and view JSON changes and deletes, the process serializes mutations, reads the current object ETag, rejects a mismatch, and then sends an unconditional mutation. This process-local optimistic concurrency requires one server replica with a `Recreate` strategy.
 
 `model.json` is the authority for display name, desired project revision, current successful project revision, render state, safe render error, default view ID, optional current-successful output summaries, the primary facts alias, and `updated_at`. The stored revision fields retain `source_revision` in their names. Output summaries and facts belong to the recorded current successful revision and match its immutable manifest. Each view object contains camera fields and etag metadata. JSON schema details must be fixed with the storage adapter; implementations must not infer an alternative key layout.
+
+`requests/{model_id}.json` holds at most 64 change requests. The server removes the oldest finished request first. Model deletion removes the object. An older server ignores this key.
 
 `updated_at` records the latest accepted model create, project edit, compatible model-release rollout, or name edit. Render-state transitions and view mutations do not change it.
 

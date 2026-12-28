@@ -449,7 +449,7 @@ class RendererTests(unittest.TestCase):
                     self.assertIn(node.tag.split("}")[-1], {"rect", "path", "g"})
                 self.assertIsNone(node.text)
             def silhouettes(page):
-                return [n.get("d") for n in page.iter() if n.get("fill") == "#243d59"]
+                return [n.get("d") for n in page.iter() if n.get("fill") == "#24262b"]
             expected = []
             for key in ("left-leg", "assembly"):
                 expected.extend(silhouettes(ET.parse(bundle / "outputs" / key / "drawing.svg")))
@@ -494,7 +494,7 @@ class RendererTests(unittest.TestCase):
                 self.assertEqual(header[-1].get("d"), _LETTERS[str(number)])
                 key = "left-leg" if number < 8 else "assembly"
                 drawing = ET.parse(bundle / "outputs" / key / "drawing.svg")
-                silhouette = ".//*[@fill='#243d59']"
+                silhouette = ".//*[@fill='#24262b']"
                 self.assertEqual(svg.find(silhouette).get("d"), drawing.find(silhouette).get("d"))
 
     def test_instruction_page_validation(self) -> None:

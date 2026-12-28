@@ -531,6 +531,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::suboptimal_flops)]
     fn look_camera_faces_the_requested_side_and_frames_the_bounds() {
         let turn = |[x, y, z, w]: [f64; 4], v: [f64; 3]| -> [f64; 3] {
             let t = [

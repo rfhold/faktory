@@ -1,6 +1,6 @@
 # View Tools and Image Semantics
 
-All tools here accept exactly `{action, input}`. Place their domain arguments inside `input`; do not flatten them or add a filter.
+Each action is a tool of its own with direct fields. The grouped tools accept the same action as `{action, input}`.
 
 ```json
 {"action":"view.render","input":{"model_id":"part","view_id":"saved-view-id"}}

@@ -2251,7 +2251,7 @@ mod tests {
                 .chain(["python", "-m", "renderer"])
                 .map(str::to_owned)
                 .collect(),
-            timeout: std::time::Duration::from_secs(60),
+            timeout: std::time::Duration::from_mins(1),
             max_output_bytes: 64 * 1024 * 1024,
             ..render_config()
         };

@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from renderer.page import _GLYPHS, _LIME, _WHITE, render_page
+from renderer.page import _GLYPHS, _ACCENT, _INK, render_page
 from renderer.faktory_design.v1 import Sheet
 
-_SLATE = "#7592b1"
-_PALE = "#c5d9ef"
+_SLATE = "#4a4d55"
+_PALE = "#c4c7cd"
 _LETTERS = {
     **_GLYPHS,
     "A": "M0 22L7 0L14 22M3 14H11",
@@ -76,7 +76,7 @@ def _width(text: str, size: int) -> float:
     return sum(_ADVANCE.get(c, 20) for c in text) * size / 22
 
 
-def _line(text: str, x: float, y: float, size: int, width: float, color=_WHITE, weight=2.6):
+def _line(text: str, x: float, y: float, size: int, width: float, color=_INK, weight=2.6):
     if _width(text, size) > width:
         raise ValueError("sheet line too wide")
     paths = []
@@ -112,7 +112,7 @@ def _table(rows: tuple[tuple[str, ...], ...], top: float) -> str:
     if extra < 0:
         raise ValueError("sheet table too wide")
     bottom = top + len(rows) * 52
-    parts = [f'<rect x="48" y="{top}" width="1104" height="52" fill="#19334e"/>']
+    parts = [f'<rect x="48" y="{top}" width="1104" height="52" fill="#1c1d20"/>']
     parts.extend(_rule(top + i * 52) for i in range(len(rows) + 1))
     x = 48
     for column, width in zip(columns, widths):
@@ -120,7 +120,7 @@ def _table(rows: tuple[tuple[str, ...], ...], top: float) -> str:
             parts.append(f'<path d="M{x} {top}V{bottom}" stroke="{_SLATE}"/>')
         for i, cell in enumerate(column):
             parts.append(_line(cell, x + 18, top + i * 52 + 17, 18, width,
-                               _WHITE if i else _LIME, 2.6 if i else 3.2))
+                               _INK if i else _ACCENT, 2.6 if i else 3.2))
         x += width + extra
     return "".join(parts)
 
@@ -128,7 +128,7 @@ def _table(rows: tuple[tuple[str, ...], ...], top: float) -> str:
 def render_sheet(sheet: Sheet, figures: dict[str, str], page_number: int = 1) -> str:
     page = [
         '<g fill="none" stroke-linejoin="round" stroke-linecap="round">',
-        _line("FAKTORY", 48, 40, 18, 200, _LIME, 3.4),
+        _line("FAKTORY", 48, 40, 18, 200, _ACCENT, 3.4),
         _line(f"ASSEMBLY / {page_number:02}", 952, 40, 18, 200, _PALE),
         _rule(80),
         _line(_normalize(sheet.title), 48, 116, 38, 1104, weight=3.2),
@@ -154,7 +154,7 @@ def render_sheet(sheet: Sheet, figures: dict[str, str], page_number: int = 1) ->
         page.append(f'<path d="M600 {y+8}v{64 + scale*900 + gap}" stroke="{_SLATE}"/>')
     for i, (key, caption) in enumerate(sheet.drawings):
         x = 48 + i * width
-        page.append(_line("AB"[i], x + 18, y + 34, 19, 30, _LIME, 3.2))
+        page.append(_line("AB"[i], x + 18, y + 34, 19, 30, _ACCENT, 3.2))
         page.append(_line(_normalize(caption), x + 60, y + 34, 19, width - 72))
         page.append(
             f'<g transform="translate({x + width/2 - 600*scale} {y+72+gap/2}) '
@@ -168,7 +168,7 @@ def render_sheet(sheet: Sheet, figures: dict[str, str], page_number: int = 1) ->
         page.append(_rule(y))
         for col, (title, lines) in enumerate(pair):
             x = 48 + col * 582
-            page.append(_line(f"{row*2 + col + 1:02}", x, y + 24, 23, 50, _LIME, 3.4))
+            page.append(_line(f"{row*2 + col + 1:02}", x, y + 24, 23, 50, _ACCENT, 3.4))
             page.append(_line(title, x + 62, y + 24, 23, 460, weight=3.4))
             for i, line in enumerate(lines):
                 page.append(_line(line, x, y + 70 + i * 31, 18, 522, _PALE))

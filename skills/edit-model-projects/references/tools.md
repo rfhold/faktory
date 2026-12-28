@@ -2,7 +2,42 @@
 
 All inputs reject unknown fields. Model IDs are kebab-case ASCII, at most 64 bytes. Revisions are exact 64-character lowercase SHA-256 identities. Files use strict relative printable-ASCII POSIX paths, at most 1024 bytes and 255 bytes per component; no absolute paths, backslashes, empty, dot, or parent components.
 
-Non-edit tools accept exactly `{action, input}`. Place the action-specific fields in `input`; do not flatten them or add a filter. `edit` accepts its direct text-edit object without an envelope.
+Every action is a tool of its own, such as `draft.change`, and takes its fields directly. The grouped tools `create`, `destroy`, `execute`, and `query` accept the same actions as `{action, input}`. `edit` accepts its direct text-edit object without an envelope.
+
+## Drafts
+
+A draft is an unsaved project on the server. It starts from the saved model, or from nothing for a new model. Drafts live in memory: a server restart discards them, so save finished work.
+
+```json
+{"model_id":"block","name":"Block","note":"Start with a block","files":[{"path":"main.py","content":"import cadquery as cq\nresult = cq.Workplane(\"XY\").box(20, 10, 5)\n"}],"looks":[{"angle":"iso"},{"angle":"top","style":"lines"}],"measures":[{"kind":"size","a":"primary"}]}
+```
+
+| Tool | Input and behavior |
+| --- | --- |
+| `draft.change` | `model_id`, `note`, `name`, `files`, `edits`, `rename`, `delete`, `entrypoint`, `requirements`, `hints`, `looks`, `measures`, `save`, `restart`, `wait_seconds`. Order: rename, files, edits, delete. All changes apply or none do. |
+| `draft.save` | `model_id`, optional `name`, `expected_revision`, `wait_seconds`. The last step must build. A newer saved revision causes a conflict. |
+| `draft.discard` | `model_id`. Removes the unsaved draft. |
+| `model.look` | `model_id`, `looks`, optional `revision` or `saved`. Uses the draft when one is open. |
+| `model.measure` | `model_id`, `measures`, optional `revision` or `saved`. |
+| `model.wait` | `model_id`, optional `wait_seconds`. Waits for the saved render. |
+| `request.create`, `request.finish`, `request.delete` | Change requests from people, stored with the model. |
+
+Each edit is `{path, old_text, new_text, all}`. `old_text` must occur exactly once unless `all` is true. `restart` drops the open draft and starts again from the saved model. `save` saves the draft if it builds.
+
+A look names an output as `output`, or a part inside an assembly as `output/part`. Use `targets` for several and `hide` to remove some. Choose an `angle`, or give `azimuth` and `elevation` in degrees. Azimuth 0 is the front and 90 is the right side. `cut` is `{axis, at, keep}` in millimetres. `style` is `shaded`, `lines`, or `drawing`. `sheet` shows one instruction page. One call accepts 8 looks and 32 measurements.
+
+A measurement has a `kind`:
+
+- `size`: the extents of `a`.
+- `between`: the distance, nearest points, and overlap volume between `a` and `b`.
+- `clashes`: each pair of overlapping parts in assembly `a`.
+- `section`: the cut area of `a` at `axis` and `at`.
+
+A failure returns the exception type, message, file, line, nearby source, and printed output. A `print` in the project appears in the result.
+
+Read `/work` for the recent steps of a draft. It links the draft files, the GLB of each step, and each picture. Subscribe to `work.changed`, `model.changed`, or `request.changed` for live notices.
+
+## Saved Projects
 
 Historical immutable AGENTS.md bytes can name retired tools. Use current release/file resource links instead; never rewrite historical guidance or recalculate its stored revision.
 

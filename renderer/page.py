@@ -1,6 +1,6 @@
-_PAPER = "#041328"
-_WHITE = "#f4f8ff"
-_LIME = "#e0fc4e"
+_PAPER = "#000"
+_INK = "#f1f3f7"
+_ACCENT = "#b3c7e6"
 
 # Single-stroke numerals in a 14 by 22 cell. No system fonts in the renderer.
 _GLYPHS = {
@@ -23,12 +23,13 @@ _GLYPHS = {
 
 
 def render_page(content: str, height: int = 900) -> str:
-    grid = "".join(f"M{x} 0V{height}" for x in range(0, 1200, 25))
-    grid += "".join(f"M0 {y}H1200" for y in range(0, height, 25))
+    grid = "".join(
+        f"M12 {y}" + "h.1m24.9 0" * 48 for y in range(12, height, 25)
+    )
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="{height}" '
         f'viewBox="0 0 1200 {height}">'
         f'<rect width="1200" height="{height}" fill="{_PAPER}"/>'
-        f'<path d="{grid}" stroke="#0b2037" stroke-width="0.7"/>'
+        f'<path d="{grid}" stroke="#2a2c31" stroke-width="2.4" stroke-linecap="round"/>'
         f'{content}</svg>'
     )

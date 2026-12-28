@@ -171,7 +171,7 @@ async fn save_page(
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="refresh" content="0;url=/print?{query}">
 <title>Faktory download</title>
-<style>body{{background:#041328;color:#edf7ff;font:1rem/1.6 monospace;margin:8vw;overflow-wrap:anywhere}}a{{color:#dbff63}}</style>
+<style>body{{background:#000;color:#f1f3f7;font:1rem/1.6 system-ui,sans-serif;margin:8vw;overflow-wrap:anywhere}}a{{color:#b3c7e6}}</style>
 <h1>Preparing your download</h1><p>{filename}</p>
 <p>If the download does not start, <a href="/print?{query}">try again</a>.</p></html>"#
     );

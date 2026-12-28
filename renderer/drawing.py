@@ -8,7 +8,7 @@ from OCP.Bnd import Bnd_Box
 from OCP.BRepBndLib import BRepBndLib
 
 from renderer.faktory_design.v1 import VIEW_AXES, Arrow, Drawing, Label, Lens, Linear, Overall
-from renderer.page import _GLYPHS, _LIME, _PAPER, _WHITE, render_page
+from renderer.page import _GLYPHS, _ACCENT, _PAPER, _INK, render_page
 from renderer.sheet import _line, _width, _wrap
 
 _PITCH = 68
@@ -55,7 +55,7 @@ def _text(label: str, center: float, y: float, length: float) -> str:
         if c != " ":
             paths.append(f'<path transform="translate({x} {y})" d="{_GLYPHS[c]}"/>')
         x += advance
-    return f'<g stroke="{_WHITE}" stroke-width="2.8">{"".join(paths)}</g>'
+    return f'<g stroke="{_INK}" stroke-width="2.8">{"".join(paths)}</g>'
 
 
 def _dimension(
@@ -71,7 +71,7 @@ def _dimension(
     return (
         f'<path stroke-width="1.4" d="M{start} {gap}V{tip}M{end} {gap}V{tip}"/>'
         f'<path stroke-width="2" d="M{start-overhang} {lane}H{end+overhang}"/>'
-        f'<path fill="{_LIME}" stroke="none" d="M{start} {lane}l{arrow} -5v10Z'
+        f'<path fill="{_ACCENT}" stroke="none" d="M{start} {lane}l{arrow} -5v10Z'
         f'M{end} {lane}l{-arrow} -5v10Z"/>{text}'
     )
 
@@ -109,7 +109,7 @@ def _arrow(start, end) -> str:
     return (
         f'<g transform="translate({x} {y}) rotate({degrees(atan2(dy, dx))})">'
         f'<path d="{body}" fill="{_PAPER}" stroke="{_PAPER}" stroke-width="7"/>'
-        f'<path d="{body}" fill="{_LIME}" stroke-width="2.6"/></g>'
+        f'<path d="{body}" fill="{_ACCENT}" stroke-width="2.6"/></g>'
     )
 
 
@@ -157,7 +157,7 @@ def _leaders(column, edge: float, sign: int, edges) -> str:
         path = f"M{start} {y}L{elbow} {row}H{edge}"
         parts.append(
             f'<path d="{path}" stroke="{_PAPER}" stroke-width="5"/>'
-            f'<path d="{path}" stroke="#98b9dc" stroke-width="1.8"/>'
+            f'<path d="{path}" stroke="#9599a2" stroke-width="1.8"/>'
         )
         if zoom:
             center = edge + sign * 110
@@ -166,12 +166,12 @@ def _leaders(column, edge: float, sign: int, edges) -> str:
                 f'<circle cx="{x}" cy="{y}" r="{radius}" stroke-width="2"/>'
                 f'<g transform="translate({center} {row})">'
                 f'<circle cx="0" cy="0" r="110" fill="{_PAPER}" stroke-width="2"/>'
-                f'<circle cx="0" cy="0" r="101" stroke="#486782" stroke-width="1"/>'
-                f'<path d="{detail}" stroke="{_WHITE}" stroke-width="2.4"/></g>'
+                f'<circle cx="0" cy="0" r="101" stroke="#4a4d55" stroke-width="1"/>'
+                f'<path d="{detail}" stroke="{_INK}" stroke-width="2.4"/></g>'
             )
-            parts.append(_line(f"{zoom}X", center + sign * 92 - 22, row - 110, 16, 50, _LIME))
+            parts.append(_line(f"{zoom}X", center + sign * 92 - 22, row - 110, 16, 50, _ACCENT))
         else:
-            parts.append(f'<circle cx="{x}" cy="{y}" r="4" stroke="{_PAPER}" stroke-width="1.5" fill="{_LIME}"/>')
+            parts.append(f'<circle cx="{x}" cy="{y}" r="4" stroke="{_PAPER}" stroke-width="1.5" fill="{_ACCENT}"/>')
         for j, line in enumerate(lines):
             if zoom:
                 tx = center - _width(line, 19) / 2
@@ -274,9 +274,9 @@ def render_figure(drawing: Drawing, shape: cq.Shape, paths: list[str]) -> str:
         outline.append(f"{command}{x},{y}")
     fill = _silhouette(shape, lambda p: project(*plane(p)))
     svg = [
-        f'<path fill="#243d59" d="{fill}"/>',
-        f'<g fill="none" stroke="{_LIME}" stroke-linejoin="round" stroke-linecap="round">',
-        f'<path stroke="{_WHITE}" stroke-width="2.6" d="{"".join(outline)}"/>',
+        f'<path fill="#24262b" d="{fill}"/>',
+        f'<g fill="none" stroke="{_ACCENT}" stroke-linejoin="round" stroke-linecap="round">',
+        f'<path stroke="{_INK}" stroke-width="2.6" d="{"".join(outline)}"/>',
     ]
     for col, edge, sign in zip(columns, (margins[0], 1200 - margins[1]), (-1, 1)):
         anchors = [(py, px, lines, zoom) for x, y, lines, zoom in col for px, py in [project(x, y)]]
