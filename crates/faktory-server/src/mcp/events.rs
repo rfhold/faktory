@@ -94,13 +94,10 @@ pub(super) async fn stream(
     let changes = server.repository.changes();
     let mut latest = changes.subscribe();
     let (mut sequence, truncated) = changes.resume(request.cursor.as_deref(), request.max_age_ms);
-    send(
-        &context,
-        McpEventMessage::Active {
-            cursor: Some(changes.cursor(sequence)),
-            truncated,
-        },
-    )
+    bounded(context.notify(
+        "notifications/events/active",
+        Some(active(&changes.cursor(sequence), truncated)),
+    ))
     .await?;
     loop {
         latest.borrow_and_update();
@@ -148,8 +145,21 @@ pub(super) async fn stream(
     }
 }
 
+/// The library's own `active` message has no `heartbeatMs`, and `OpenCode` refuses one without it.
+fn active(cursor: &str, truncated: bool) -> Value {
+    json!({
+        "cursor": cursor,
+        "truncated": truncated,
+        "heartbeatMs": u64::try_from(HEARTBEAT.as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
 async fn send(context: &ServerContext, message: McpEventMessage) -> ServerResult<()> {
-    tokio::time::timeout(Duration::from_secs(10), context.event(message))
+    bounded(context.event(message)).await
+}
+
+async fn bounded<E>(sent: impl Future<Output = Result<(), E>>) -> ServerResult<()> {
+    tokio::time::timeout(Duration::from_secs(10), sent)
         .await
         .map_err(|_| ServerError::internal("event stream expired"))?
         .map_err(|_| ServerError::internal("event stream closed"))
@@ -158,6 +168,14 @@ async fn send(context: &ServerContext, message: McpEventMessage) -> ServerResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_opened_stream_grants_a_heartbeat() {
+        assert_eq!(
+            active("a:1", true),
+            json!({"cursor": "a:1", "truncated": true, "heartbeatMs": 15000})
+        );
+    }
 
     #[test]
     fn event_types_are_ones_opencode_accepts() {
