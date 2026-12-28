@@ -6,8 +6,7 @@ use mcp::{McpEventDefinition, McpEventList, McpEventMessage, McpEventStreamReque
 use tokio::{sync::Semaphore, time::Instant};
 
 use super::{
-    Deserialize, FaktoryMcp, ServerContext, ServerError, ServerResult, Value, json,
-    model_id_property, uniform,
+    Deserialize, FaktoryMcp, ServerContext, ServerError, ServerResult, Value, json, uniform,
 };
 
 static STREAMS: Semaphore = Semaphore::const_new(32);
@@ -36,6 +35,7 @@ const EVENTS: [(&str, Option<&str>, &str); 4] = [
     ),
 ];
 
+// OpenCode skips an event type when a schema has a `pattern`.
 pub(super) fn list() -> McpEventList {
     let object = |value: Value| value.as_object().cloned();
     McpEventList {
@@ -47,7 +47,9 @@ pub(super) fn list() -> McpEventList {
                     "{description} Read the linked resource for details. Replays up to 512 recent notices from a cursor; after a truncated start, read again."
                 )),
                 input_schema: object(json!({
-                    "type":"object","properties":{"model_id":model_id_property()},
+                    "type":"object","properties":{"model_id":{
+                        "type":"string","maxLength":64,"description":"Only this model."
+                    }},
                     "additionalProperties":false
                 })),
                 payload_schema: object(json!({
@@ -154,4 +156,20 @@ async fn send(context: &ServerContext, message: McpEventMessage) -> ServerResult
         .await
         .map_err(|_| ServerError::internal("event stream expired"))?
         .map_err(|_| ServerError::internal("event stream closed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_types_are_ones_opencode_accepts() {
+        let list = json!(list());
+        for event in list["events"].as_array().unwrap() {
+            assert_eq!(event["delivery"], json!(["push"]));
+            assert_eq!(event["inputSchema"]["type"], "object");
+            assert_eq!(event["payloadSchema"]["type"], "object");
+        }
+        assert!(!list.to_string().contains("\"pattern\""));
+    }
 }
