@@ -764,6 +764,18 @@ impl Repository {
         self.create_project(model_id, name, project).await
     }
 
+    /// Build a canonical project that is not stored, for a draft.
+    pub(crate) async fn assemble_project(
+        &self,
+        files: Vec<ProjectFile>,
+        entrypoint: String,
+        requirements: Vec<DirectRequirement>,
+        hints: &str,
+    ) -> Result<ProjectBundle, RepositoryError> {
+        let (locks, guidance) = self.resolve_project_requirements(&requirements).await?;
+        ProjectBundle::new(files, entrypoint, requirements, locks, &guidance, hints)
+    }
+
     pub async fn create_project(
         &self,
         model_id: &str,
@@ -901,6 +913,63 @@ impl Repository {
         Ok(guidance)
     }
 
+    /// Apply an edit with its dependencies resolved, without storing the result.
+    pub(crate) async fn apply_project_edit(
+        &self,
+        project: &ProjectBundle,
+        edit: &ProjectEdit,
+    ) -> Result<ProjectBundle, RepositoryError> {
+        let mut resolved = edit.clone();
+        if let Some(requirements) = resolved.final_requirements()? {
+            let (locks, guidance) = self.resolve_project_requirements(&requirements).await?;
+            resolved.locks = Some(locks);
+            resolved.dependency_guidance = guidance;
+        } else if !project.requirements.is_empty() && resolved.dependency_guidance.is_empty() {
+            let locks = resolved.locks.as_ref().unwrap_or(&project.locks);
+            resolved.dependency_guidance = self.dependency_guidance(locks).await?;
+        }
+        project.apply(&resolved)
+    }
+
+    /// Make an already assembled project the desired revision of an existing model.
+    pub(crate) async fn save_project(
+        &self,
+        model_id: &str,
+        expected_revision: &str,
+        name: Option<&str>,
+        project: &ProjectBundle,
+    ) -> Result<ModelRecord, RepositoryError> {
+        validate_revision(expected_revision)?;
+        if let Some(name) = name {
+            validate_name(name)?;
+        }
+        self.validate_project(project).await?;
+        self.validate_project_closure(model_id, project.clone())
+            .await?;
+        let _guard = self.mutations.lock().await;
+        let loaded = self.get_model(model_id).await?;
+        let mut record = loaded.record;
+        if record.desired_source_revision != expected_revision {
+            return Err(RepositoryError::Conflict);
+        }
+        let revision = project.digest()?;
+        self.put_immutable(
+            &project_key(model_id, &revision),
+            Bytes::from(project.canonical_bytes()?),
+        )
+        .await?;
+        if let Some(name) = name {
+            name.clone_into(&mut record.name);
+        }
+        record.desired_source_revision = revision;
+        record.render_state = StoredRenderState::Pending;
+        record.render_error.clear();
+        record.updated_at = mutation_timestamp(Some(record.updated_at))?;
+        self.save_model(&record, PutCondition::Matches(loaded.storage_etag))
+            .await?;
+        Ok(record)
+    }
+
     pub async fn edit_project(
         &self,
         model_id: &str,
@@ -935,18 +1004,7 @@ impl Repository {
         let mut record = loaded.record;
         let source_changed = if let Some(edit) = edit {
             let project = self.get_project(model_id, expected_revision).await?;
-            let mut resolved_edit = edit.clone();
-            if let Some(requirements) = resolved_edit.final_requirements()? {
-                let (locks, guidance) = self.resolve_project_requirements(&requirements).await?;
-                resolved_edit.locks = Some(locks);
-                resolved_edit.dependency_guidance = guidance;
-            } else if !project.requirements.is_empty()
-                && resolved_edit.dependency_guidance.is_empty()
-            {
-                let locks = resolved_edit.locks.as_ref().unwrap_or(&project.locks);
-                resolved_edit.dependency_guidance = self.dependency_guidance(locks).await?;
-            }
-            let next = project.apply(&resolved_edit)?;
+            let next = self.apply_project_edit(&project, edit).await?;
             self.validate_project_closure(model_id, next.clone())
                 .await?;
             let revision = next.digest()?;

@@ -192,7 +192,43 @@ async fn http_tools_preserve_uniform_names_and_schema_snapshot() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect::<Vec<_>>();
     names.sort_unstable();
-    assert_eq!(names, ["create", "destroy", "edit", "execute", "query"]);
+    assert_eq!(
+        names,
+        [
+            "create",
+            "dependencies.set",
+            "destroy",
+            "draft.change",
+            "draft.discard",
+            "draft.save",
+            "edit",
+            "entrypoint.set",
+            "execute",
+            "file.create",
+            "file.destroy",
+            "file.rename",
+            "model.create",
+            "model.destroy",
+            "model.glob",
+            "model.grep",
+            "model.look",
+            "model.measure",
+            "model.print",
+            "model.release.publish",
+            "model.render.retry",
+            "model.set-name",
+            "model.wait",
+            "query",
+            "request.create",
+            "request.delete",
+            "request.finish",
+            "view.create",
+            "view.destroy",
+            "view.render",
+            "view.set-default",
+            "view.update"
+        ]
+    );
     let mut schemas = tools
         .iter()
         .map(|tool| json!({"name":tool["name"],"inputSchema":tool["inputSchema"]}))
@@ -202,7 +238,7 @@ async fn http_tools_preserve_uniform_names_and_schema_snapshot() {
         crate::model::project::hex_digest(Sha256::digest(serde_json::to_vec(&schemas).unwrap()));
     assert_eq!(
         digest,
-        "23ffa6ce7c603c142dfb81999327c33ba0bc166ddc5c7f2ab5612c86c777217c"
+        "17908e5900cafac31469998419b5e61a5728af76a2269fa11077c7d4f8d1e5ed"
     );
 }
 

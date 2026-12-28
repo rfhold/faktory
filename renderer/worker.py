@@ -1126,12 +1126,12 @@ def _take_look(
         sheet = design.sheets[page - 1]
         figures = {key: _figure(outputs[key]) for key, _ in sheet.drawings}
         svg.write_text(render_sheet(sheet, figures, page), encoding="utf-8")
-        return {"file": svg.name}
+        return {"file": svg.name, "page": page}
     if style == "drawing":
         if look["output"] not in outputs:
             raise inspection.RequestError(f"no output named {look['output']}")
         svg.write_text(render_page(_figure(outputs[look["output"]])), encoding="utf-8")
-        return {"file": svg.name}
+        return {"file": svg.name, "page": 0}
     if style not in ("shaded", "lines"):
         raise inspection.RequestError("style must be shaded, lines or drawing")
     azimuth, elevation = inspection.direction(look)

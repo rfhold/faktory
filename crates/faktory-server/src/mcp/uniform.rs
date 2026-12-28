@@ -7,9 +7,127 @@ use mcp::{
 
 use super::*;
 use crate::model::{
+    ModelRequest,
     project::{MAX_PROJECT_FILE_BYTES, normalize_user_path},
     validate_model_id,
 };
+
+const GUIDE: &str = "Faktory builds CadQuery models on the server. Work here, not in local files: draft.change edits a draft, builds it and returns pictures, sizes and the failing line in one call. model.look and model.measure inspect without changing anything. draft.save makes the draft the model. Read a model's /open resource first; it lists changes people asked for.";
+
+/// Every action with its group. Each is also a tool of its own.
+const ACTIONS: [(&str, &str, &str); 27] = [
+    (
+        "execute",
+        "draft.change",
+        "Change a model's draft and build it, without saving a revision. Takes whole files, exact text edits, renames and deletions together, and returns pictures, sizes, measurements, printed output, or the failing project line. Starts from the saved model, or starts a new model when none exists. Send no changes to build again. Set save to keep the result once it builds.",
+    ),
+    (
+        "execute",
+        "draft.save",
+        "Save a built draft as the model's next revision and wait for its render. Creates the model if it is new.",
+    ),
+    (
+        "destroy",
+        "draft.discard",
+        "Throw away a model's unsaved draft.",
+    ),
+    (
+        "query",
+        "model.look",
+        "Take up to eight pictures from any angle, cut open, with parts hidden, as line drawings or as sheets. Shows the draft when there is one.",
+    ),
+    (
+        "query",
+        "model.measure",
+        "Measure size, distance and overlap between parts, clashes in an assembly, or a cross-section. Uses the draft when there is one.",
+    ),
+    (
+        "query",
+        "model.wait",
+        "Wait for the saved model to finish rendering, then return its state or the failing line.",
+    ),
+    (
+        "create",
+        "request.create",
+        "Note a change someone wants on a model.",
+    ),
+    (
+        "execute",
+        "request.finish",
+        "Mark a requested change as done, with an optional reply.",
+    ),
+    ("destroy", "request.delete", "Remove a requested change."),
+    (
+        "create",
+        "model.create",
+        "Create a saved model from complete files. Prefer draft.change, which builds before saving.",
+    ),
+    ("create", "file.create", "Add one file to the saved model."),
+    ("create", "view.create", "Save a named camera view."),
+    (
+        "destroy",
+        "file.destroy",
+        "Remove one file from the saved model.",
+    ),
+    ("destroy", "view.destroy", "Delete a saved view."),
+    (
+        "destroy",
+        "model.destroy",
+        "Permanently delete an unpublished model.",
+    ),
+    ("execute", "model.set-name", "Rename a model."),
+    (
+        "execute",
+        "file.rename",
+        "Rename one file in the saved model.",
+    ),
+    (
+        "execute",
+        "entrypoint.set",
+        "Choose the Python file the saved model starts from.",
+    ),
+    (
+        "execute",
+        "dependencies.set",
+        "Set which released models the saved model uses.",
+    ),
+    ("execute", "view.update", "Change a saved view."),
+    (
+        "execute",
+        "view.set-default",
+        "Choose the view a model opens with.",
+    ),
+    (
+        "execute",
+        "model.render.retry",
+        "Render a failed saved model again.",
+    ),
+    (
+        "execute",
+        "model.release.publish",
+        "Permanently publish an immutable release of a ready model. Compatible models that use it are updated.",
+    ),
+    (
+        "query",
+        "model.glob",
+        "Find saved project files by path pattern.",
+    ),
+    (
+        "query",
+        "model.grep",
+        "Search saved project files with a regular expression.",
+    ),
+    (
+        "query",
+        "view.render",
+        "Take the picture of a saved view of the saved model.",
+    ),
+    (
+        "query",
+        "model.print",
+        "Get a five-minute link to a printable STL, or to a ZIP of all printable parts.",
+    ),
+];
 
 const GLB_MIME: &str = "model/gltf-binary";
 const PDF_MIME: &str = "application/pdf";
@@ -22,11 +140,19 @@ const INSTRUCTIONS: [(&str, &str); 2] = [
 
 impl ServerHandler for FaktoryMcp {
     fn server_info(&self) -> ServerInfo {
-        ServerInfo::new("faktory", "0.2.6")
+        ServerInfo::new("faktory", env!("CARGO_PKG_VERSION"))
+    }
+
+    fn instructions(&self) -> Option<String> {
+        Some(GUIDE.to_owned())
     }
 
     fn capabilities(&self) -> ServerCapabilities {
-        ServerCapabilities::new().tools().resources().skills()
+        ServerCapabilities::new()
+            .tools()
+            .resources()
+            .skills()
+            .events()
     }
 
     fn skill_catalog(&self) -> Option<Arc<mcp::skills::SkillCatalog>> {
@@ -54,6 +180,14 @@ impl ServerHandler for FaktoryMcp {
     ) -> BoxFuture<ServerResult<McpToolResult>> {
         let server = self.clone();
         Box::pin(async move {
+            if let Some((group, action, _)) =
+                ACTIONS.iter().find(|(_, action, _)| *action == call.name)
+            {
+                if !call.arguments.is_object() {
+                    return Err(ServerError::invalid_params("input must be an object"));
+                }
+                return server.action(group, action, call).await;
+            }
             if !["create", "edit", "destroy", "execute", "query"].contains(&call.name.as_str()) {
                 return Err(ServerError::method_not_found("unknown tool"));
             }
@@ -78,6 +212,25 @@ impl ServerHandler for FaktoryMcp {
         })
     }
 
+    fn list_events(
+        &self,
+        cursor: Option<String>,
+        _: ServerContext,
+    ) -> BoxFuture<ServerResult<mcp::McpEventList>> {
+        Box::pin(async move {
+            reject_cursor(cursor)?;
+            Ok(events::list())
+        })
+    }
+
+    fn stream_events(
+        &self,
+        request: mcp::McpEventStreamRequest,
+        context: ServerContext,
+    ) -> BoxFuture<ServerResult<()>> {
+        Box::pin(events::stream(self.clone(), request, context))
+    }
+
     fn list_resources(
         &self,
         cursor: Option<String>,
@@ -86,10 +239,20 @@ impl ServerHandler for FaktoryMcp {
         Box::pin(async move {
             reject_cursor(cursor)?;
             Ok(McpResourceList {
-                resources: vec![mcp::parse_resource_definition(&json!({
-                    "uri":"faktory://models", "name":"Models", "mimeType":"application/json",
-                    "description":"Model collection with canonical project, release, view, and stored-image links."
-                })).expect("static resource definition")], next_cursor: None,
+                resources: [
+                    json!({
+                        "uri":"faktory://models", "name":"Models", "mimeType":"application/json",
+                        "description":"Model collection with canonical project, release, view, and stored-image links."
+                    }),
+                    json!({
+                        "uri":"faktory://work", "name":"Work in progress", "mimeType":"application/json",
+                        "description":"Drafts and recent build steps, newest first. Kept in memory and lost on restart."
+                    }),
+                ]
+                .iter()
+                .map(|value| mcp::parse_resource_definition(value).expect("static resource definition"))
+                .collect(),
+                next_cursor: None,
             })
         })
     }
@@ -116,6 +279,31 @@ impl ServerHandler for FaktoryMcp {
                 (
                     "faktory://models/{model_id}/open",
                     "Project summary and guidance",
+                    "application/json",
+                ),
+                (
+                    "faktory://models/{model_id}/work",
+                    "Draft files and recent build steps",
+                    "application/json",
+                ),
+                (
+                    "faktory://models/{model_id}/work/files/{path}",
+                    "Draft file",
+                    "text/plain",
+                ),
+                (
+                    "faktory://models/{model_id}/work/steps/{step}/outputs/{output_id}/model.glb",
+                    "Output as it was at a build step",
+                    GLB_MIME,
+                ),
+                (
+                    "faktory://models/{model_id}/work/steps/{step}/looks/{look}",
+                    "Picture from a build step",
+                    "image/png",
+                ),
+                (
+                    "faktory://models/{model_id}/requests",
+                    "Changes people asked for",
                     "application/json",
                 ),
                 (
@@ -276,7 +464,7 @@ pub(super) fn model_uri(id: &str) -> String {
     format!("faktory://models/{id}")
 }
 
-fn encoded_path(path: &str) -> String {
+pub(super) fn encoded_path(path: &str) -> String {
     use std::fmt::Write as _;
     let mut encoded = String::new();
     for byte in path.bytes() {
@@ -351,6 +539,12 @@ async fn desired_project(
             error
         }
     })
+}
+
+fn blob_resource(uri: &str, mime: &str, bytes: &[u8]) -> McpResourceResult {
+    McpResourceResult {
+        raw: json!({"contents":[{"uri":uri,"mimeType":mime,"blob":BASE64.encode(bytes)}]}),
+    }
 }
 
 fn image_resource(uri: &str, image: &str, metadata: Value) -> McpResourceResult {
@@ -453,8 +647,36 @@ impl FaktoryMcp {
                 json!({"models":models.iter().map(|model| json!({"model":model,"uri":model_uri(&model.id)})).collect::<Vec<_>>()}),
             ));
         }
+        if uri == "faktory://work" {
+            return Ok(json_resource(uri, self.work_index().await));
+        }
         let segments = parts(uri)?;
         let id = segments[0];
+        match &segments[1..] {
+            ["work"] => return Ok(json_resource(uri, self.work(id).await?)),
+            ["work", "files", path] => {
+                let path = decoded_path(path)?;
+                let text = self.work_file(id, &path).await?;
+                let metadata = json!({"model_id":id,"draft":true,"path":path});
+                return Ok(text_resource(uri, "text/plain", text, metadata));
+            }
+            ["work", "steps", step, "outputs", output, "model.glb"] => {
+                let glb = self.work_blob(id, step, "outputs", output).await?;
+                return Ok(blob_resource(uri, GLB_MIME, &glb));
+            }
+            ["work", "steps", step, "looks", look] => {
+                let image = self.work_blob(id, step, "looks", look).await?;
+                return Ok(blob_resource(uri, "image/png", &image));
+            }
+            ["requests"] => {
+                let requests = self.repository.model_requests(id).await?;
+                return Ok(json_resource(
+                    uri,
+                    json!({"model_id":id,"requests":requests}),
+                ));
+            }
+            _ => {}
+        }
         let print = match &segments[1..] {
             ["revisions", revision, "outputs", output_id, "print"] => {
                 Some((*revision, Some(*output_id)))
@@ -558,13 +780,27 @@ impl FaktoryMcp {
                         json!({"output_id":output_id,"uri":format!("{base}/revisions/{revision}/outputs/{output_id}/model.glb"),"mimeType":GLB_MIME})
                     })
                     .collect::<Vec<_>>();
-                json!({"model":model,"uri":base,"project_uri":format!("{base}/project"),"open_uri":format!("{base}/open"),"files_uri":format!("{base}/files"),"hints_uri":format!("{base}/hints"),"releases_uri":format!("{base}/releases"),"views_uri":format!("{base}/views"),"images":image_links(&model),"glb_outputs":glb_outputs,"drawing_outputs":drawing_outputs,"instruction_outputs":instruction_outputs,"instruction_pdf":instruction_pdf,"print_outputs":print_outputs,"print_set_uri":print_set_uri})
+                json!({"model":model,"render_failure":self.failure(&model),"work_uri":format!("{base}/work"),"requests_uri":format!("{base}/requests"),"uri":base,"project_uri":format!("{base}/project"),"open_uri":format!("{base}/open"),"files_uri":format!("{base}/files"),"hints_uri":format!("{base}/hints"),"releases_uri":format!("{base}/releases"),"views_uri":format!("{base}/views"),"images":image_links(&model),"glb_outputs":glb_outputs,"drawing_outputs":drawing_outputs,"instruction_outputs":instruction_outputs,"instruction_pdf":instruction_pdf,"print_outputs":print_outputs,"print_set_uri":print_set_uri})
             }
             ["project"] => {
                 let project = desired_project(&self.repository, id, &desired).await?;
                 json!({"model":model,"project":project,"revision":desired,"files_uri":format!("{base}/files")})
             }
-            ["open"] => workspace::model_open(&self.repository, id).await?,
+            ["open"] => {
+                let mut value = workspace::model_open(&self.repository, id).await?;
+                value["render_failure"] = json!(self.failure(&model));
+                value["requests"] = self
+                    .repository
+                    .model_requests(id)
+                    .await?
+                    .iter()
+                    .filter(|request| request.done_at.is_none())
+                    .map(|request| json!(request))
+                    .collect();
+                value["draft"] = self.work(id).await?["draft"].take();
+                value["work_uri"] = json!(format!("{base}/work"));
+                value
+            }
             ["files"] => {
                 let project = desired_project(&self.repository, id, &desired).await?;
                 let mut files = workspace::file_index(&project.files);
@@ -789,6 +1025,34 @@ impl FaktoryMcp {
         call: McpToolCall,
     ) -> ServerResult<McpToolResult> {
         let output = match (tool, action) {
+            ("execute", "draft.change") => return Ok(self.change_draft(parse(call)?).await),
+            ("execute", "draft.save") => return Ok(self.save_draft(parse(call)?).await),
+            ("destroy", "draft.discard") => self.discard_draft(&parse(call)?).await,
+            ("query", "model.look") => {
+                action_fields(&call, &["model_id", "revision", "saved", "looks"])?;
+                return Ok(self.look(parse(call)?).await);
+            }
+            ("query", "model.measure") => {
+                action_fields(&call, &["model_id", "revision", "saved", "measures"])?;
+                return Ok(self.look(parse(call)?).await);
+            }
+            ("query", "model.wait") => return Ok(self.wait_model(parse(call)?).await),
+            ("create", "request.create") => self.create_request(parse(call)?).await,
+            ("execute", "request.finish") => {
+                let input: RequestFinishInput = parse(call)?;
+                self.change_request(&input.model_id, &input.request_id, |requests, at| {
+                    requests[at].done_at = Some(crate::changes::now());
+                    requests[at].reply = input.reply;
+                })
+                .await
+            }
+            ("destroy", "request.delete") => {
+                let input: RequestIdInput = parse(call)?;
+                self.change_request(&input.model_id, &input.request_id, |requests, at| {
+                    requests.remove(at);
+                })
+                .await
+            }
             ("destroy", "model.destroy") => {
                 let input: ModelDestroyInput = parse(call)?;
                 let repository = self.repository.clone();
@@ -932,6 +1196,82 @@ impl FaktoryMcp {
             Err(error) => tool_error(error),
         })
     }
+}
+
+impl FaktoryMcp {
+    async fn create_request(&self, input: RequestInput) -> Result<Value, RepositoryError> {
+        let text = input.text.trim().to_owned();
+        if text.is_empty()
+            || text.chars().count() > 2_000
+            || input
+                .part
+                .as_ref()
+                .is_some_and(|part| part.is_empty() || part.len() > 200)
+        {
+            return Err(RepositoryError::Invalid);
+        }
+        validate_model_id(&input.model_id)?;
+        if !self.work_exists(&input.model_id).await {
+            self.repository.get_model(&input.model_id).await?;
+        }
+        let request = ModelRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            text,
+            part: input.part,
+            at: crate::changes::now(),
+            done_at: None,
+            reply: None,
+        };
+        let value = json!({"model_id":input.model_id,"request":request});
+        self.repository
+            .change_requests(&input.model_id, |requests| {
+                requests.push(request);
+                Ok(())
+            })
+            .await?;
+        Ok(value)
+    }
+
+    async fn change_request(
+        &self,
+        model_id: &str,
+        request_id: &str,
+        change: impl FnOnce(&mut Vec<ModelRequest>, usize) + Send,
+    ) -> Result<Value, RepositoryError> {
+        self.repository
+            .change_requests(model_id, |requests| {
+                let at = requests
+                    .iter()
+                    .position(|request| request.id == request_id)
+                    .ok_or(RepositoryError::NotFound)?;
+                change(requests, at);
+                Ok(json!({"model_id":model_id,"requests":requests}))
+            })
+            .await
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestInput {
+    model_id: String,
+    text: String,
+    part: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestIdInput {
+    model_id: String,
+    request_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestFinishInput {
+    model_id: String,
+    request_id: String,
+    reply: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1262,12 +1602,18 @@ pub(super) fn definitions() -> Vec<McpToolDefinition> {
         }),
         &["uri", "expected_revision", "edits"],
     );
-    vec![
+    let model_only = object(json!({"model_id":model_id_property()}), &["model_id"]);
+    let request_id = json!({"type":"string","minLength":1,"maxLength":64});
+    let mut tools = vec![
         definition(
             "create",
-            "Create a new model, caller file, or generated-ID saved view; never upsert.",
+            "Create a new model, caller file, generated-ID saved view, or change request; never upsert.",
             false,
-            json!({"type":"object","oneOf":[variant("model.create",model_create_definition().input_schema),project_action_schema("file.create"),view_create]}),
+            json!({"type":"object","oneOf":[variant("request.create",object(json!({
+                    "model_id":model_id_property(),
+                    "text":{"type":"string","minLength":1,"maxLength":2000},
+                    "part":{"type":"string","minLength":1,"maxLength":200,"description":"Optional output or output/part the change is about."}
+                }),&["model_id","text"])),variant("model.create",model_create_definition().input_schema),project_action_schema("file.create"),view_create]}),
         ),
         definition(
             "edit",
@@ -1279,13 +1625,24 @@ pub(super) fn definitions() -> Vec<McpToolDefinition> {
             "destroy",
             "Guarded removal of an existing caller file, saved view, or unpublished model. Model releases cannot be deleted.",
             false,
-            json!({"type":"object","oneOf":[project_action_schema("file.destroy"),variant("view.destroy",view_destroy),variant("model.destroy",object(json!({"model_id":model_id_property(),"expected_revision":revision_schema("Exact desired project revision.")}),&["model_id","expected_revision"]))]}),
+            json!({"type":"object","oneOf":[variant("draft.discard",model_only),variant("request.delete",object(json!({"model_id":model_id_property(),"request_id":request_id}),&["model_id","request_id"])),project_action_schema("file.destroy"),variant("view.destroy",view_destroy),variant("model.destroy",object(json!({"model_id":model_id_property(),"expected_revision":revision_schema("Exact desired project revision.")}),&["model_id","expected_revision"]))]}),
         ),
         definition(
             "execute",
             "Change non-text project settings, saved views, retry rendering, or publish an immutable release.",
             false,
             json!({"type":"object","oneOf":[
+                variant("draft.change",draft_change_schema()),
+                variant("draft.save",object(json!({
+                    "model_id":model_id_property(),
+                    "name":{"type":"string","minLength":1,"description":"Display name for a new or renamed model."},
+                    "expected_revision":revision_schema("Only after a conflict: the current saved revision this draft should replace."),
+                    "wait_seconds":wait_schema()
+                }),&["model_id"])),
+                variant("request.finish",object(json!({
+                    "model_id":model_id_property(),"request_id":request_id,
+                    "reply":{"type":"string","maxLength":2000}
+                }),&["model_id","request_id"])),
                 variant("model.set-name",object(json!({"model_id":model_id_property(),"expected_revision":revision_schema("Exact desired revision."),"name":{"type":"string","minLength":1}}),&["model_id","expected_revision","name"])),
                 project_action_schema("file.rename"),project_action_schema("entrypoint.set"),project_action_schema("dependencies.set"),
                 view_update,variant("view.set-default",view_id.clone()),variant("model.render.retry",model_retry_definition().input_schema),variant("model.release.publish",model_release_publish_definition().input_schema)
@@ -1295,11 +1652,129 @@ pub(super) fn definitions() -> Vec<McpToolDefinition> {
             "query",
             "Search, render a saved view, or request a five-minute print link. Omit output_id for a ZIP of all printable outputs.",
             true,
-            json!({"type":"object","oneOf":[variant("model.glob",model_glob_definition().input_schema),variant("model.grep",model_grep_definition().input_schema),variant("view.render",view_id),
+            json!({"type":"object","oneOf":[
+                variant("model.look",inspect_schema("looks",&looks_schema())),
+                variant("model.measure",inspect_schema("measures",&measures_schema())),
+                variant("model.wait",object(json!({"model_id":model_id_property(),"wait_seconds":wait_schema()}),&["model_id"])),
+                variant("model.glob",model_glob_definition().input_schema),variant("model.grep",model_grep_definition().input_schema),variant("view.render",view_id),
                 variant("model.print",object(json!({"model_id":model_id_property(),"revision":revision_schema("Exact current successful revision."),"output_id":model_id_property()}),&["model_id","revision"]))
             ]}),
         ),
-    ]
+    ];
+    let single = tools
+        .iter()
+        .flat_map(|tool| tool.input_schema["oneOf"].as_array().into_iter().flatten())
+        .map(|variant| {
+            let name = variant["properties"]["action"]["const"]
+                .as_str()
+                .expect("static action name");
+            let (group, _, description) = ACTIONS
+                .iter()
+                .find(|(_, action, _)| *action == name)
+                .expect("described action");
+            let mut tool = definition(
+                name,
+                description,
+                *group == "query",
+                variant["properties"]["input"].clone(),
+            );
+            tool.annotations.as_mut().expect("static annotations")["destructiveHint"] =
+                json!(*group == "destroy" || name == "model.release.publish");
+            tool
+        })
+        .collect::<Vec<_>>();
+    tools.extend(single);
+    tools
+}
+
+fn wait_schema() -> Value {
+    json!({"type":"integer","minimum":0,"maximum":280,"default":150,"description":"How long to wait before returning while it is still building."})
+}
+
+fn cut_schema() -> Value {
+    json!({
+        "type":"object","description":"Slice the model open at one plane, in millimetres. keep below removes everything past the plane.",
+        "properties":{"axis":{"enum":["x","y","z"]},"at":{"type":"number"},"keep":{"enum":["below","above"],"default":"below"}},
+        "required":["axis","at"],"additionalProperties":false
+    })
+}
+
+fn looks_schema() -> Value {
+    let paths = json!({"type":"array","maxItems":128,"items":{"type":"string"}});
+    json!({
+        "type":"array","maxItems":8,
+        "description":"Pictures to take. Defaults per look: the primary output, shaded, from angle iso. Outputs are named output, and parts inside an assembly output/part.",
+        "items":{
+            "type":"object","properties":{
+                "output":{"type":"string","description":"One output, or a part as output/part."},
+                "targets":paths,"hide":paths,
+                "angle":{"enum":["iso","iso-back","iso-left","iso-below","front","back","left","right","top","bottom"]},
+                "azimuth":{"type":"number","description":"Degrees around the model instead of angle: 0 front, 90 right, 180 back."},
+                "elevation":{"type":"number","minimum":-90,"maximum":90},
+                "cut":cut_schema(),
+                "style":{"enum":["shaded","lines","drawing"],"description":"drawing shows the output's declared dimensioned drawing."},
+                "sheet":{"type":"integer","minimum":1,"maximum":8,"description":"Show this instruction sheet page instead."}
+            },"additionalProperties":false
+        }
+    })
+}
+
+fn measures_schema() -> Value {
+    json!({
+        "type":"array","maxItems":32,
+        "description":"Measurements in millimetres. size of a; between a and b gives distance, nearest points, box gaps and overlap; clashes finds overlapping parts in assembly a; section gives the cut area of a at a plane.",
+        "items":{
+            "type":"object","properties":{
+                "kind":{"enum":["size","between","clashes","section"]},
+                "a":{"type":"string","description":"Output, or part as output/part."},
+                "b":{"type":"string"},
+                "axis":{"enum":["x","y","z"]},"at":{"type":"number"}
+            },"required":["a"],"additionalProperties":false
+        }
+    })
+}
+
+fn inspect_schema(name: &str, items: &Value) -> Value {
+    let mut items = items.clone();
+    items["minItems"] = json!(1);
+    let mut schema = object(
+        json!({
+            "model_id":model_id_property(),
+            "revision":revision_schema("Optional exact revision to use."),
+            "saved":{"type":"boolean","default":false,"description":"Use the saved model even when a draft is open."}
+        }),
+        &["model_id", name],
+    );
+    schema["properties"][name] = items;
+    schema
+}
+
+fn draft_change_schema() -> Value {
+    object(
+        json!({
+            "model_id":model_id_property(),
+            "note":{"type":"string","maxLength":200,"description":"A few plain words for the person watching, such as: Lid now clears the fan."},
+            "name":{"type":"string","minLength":1,"description":"Display name, limited to 200 UTF-8 bytes."},
+            "files":{"type":"array","maxItems":128,"items":project_file_schema(),"description":"Complete files to add or replace."},
+            "edits":{"type":"array","maxItems":256,"description":"Exact text replacements, applied in order after files. All apply or none do.","items":object(json!({
+                "path":project_path_schema(),
+                "old_text":{"type":"string","minLength":1,"description":"Must appear exactly once unless all is set."},
+                "new_text":{"type":"string"},
+                "all":{"type":"boolean","default":false}
+            }),&["path","old_text","new_text"])},
+            "rename":{"type":"array","maxItems":64,"items":object(json!({"from":project_path_schema(),"to":project_path_schema()}),&["from","to"]),"description":"Applied before files and edits."},
+            "delete":{"type":"array","maxItems":128,"items":project_path_schema(),"description":"Applied last."},
+            "entrypoint":project_path_schema(),
+            "requirements":{"type":"array","maxItems":64,"items":dependency_schema()},
+            "hints":{"type":"string","description":"Replaces the model's own notes for the next author."},
+            "looks":looks_schema(),
+            "measures":measures_schema(),
+            "save":{"type":"boolean","default":false,"description":"Save as the model's next revision if it builds."},
+            "restart":{"type":"boolean","default":false,"description":"Drop the open draft and begin again from the saved model."},
+            "wait_seconds":wait_schema()
+        }),
+        &["model_id"],
+    )
 }
 
 #[cfg(test)]
@@ -1764,6 +2239,146 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
+    async fn drafts_build_in_place_explain_failures_and_save_once() {
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
+        let config = crate::render::RenderConfig {
+            command: ["uv", "run", "--directory", workspace.to_str().unwrap()]
+                .into_iter()
+                .chain(["python", "-m", "renderer"])
+                .map(str::to_owned)
+                .collect(),
+            timeout: std::time::Duration::from_secs(60),
+            max_output_bytes: 64 * 1024 * 1024,
+            ..render_config()
+        };
+        let renders = RenderQueue::start(repository.clone(), config).unwrap();
+        let server = FaktoryMcp::new(repository.clone(), renders, "https://example.org").unwrap();
+        let call = async |name: &str, arguments: Value| {
+            rpc(
+                &server,
+                "tools/call",
+                json!({"name":name,"arguments":arguments}),
+            )
+            .await["result"]
+                .clone()
+        };
+        let read = async |uri: &str| {
+            rpc(&server, "resources/read", json!({"uri":uri})).await["result"]["contents"][0]
+                .clone()
+        };
+
+        let built = call(
+            "draft.change",
+            json!({
+                "model_id":"block","name":"Block","note":"Start with a block",
+                "files":[{"path":"main.py","content":"import cadquery as cq\nresult = cq.Workplane(\"XY\").box(20, 10, 5)\n"}],
+                "looks":[{"angle":"iso","style":"lines"}],
+                "measures":[{"kind":"size"}]
+            }),
+        )
+        .await;
+        assert_eq!(built["structuredContent"]["state"], "ok", "{built}");
+        assert_eq!(built["structuredContent"]["step"], 1);
+        assert!(
+            built["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "image")
+        );
+        assert!(repository.list_models().await.unwrap().is_empty());
+
+        let broken = call(
+            "draft.change",
+            json!({
+                "model_id":"block","note":"Round the edges",
+                "edits":[{"path":"main.py","old_text":".box(20, 10, 5)","new_text":".box(20, 10, 5).edges().fillet(9)"}],
+                "save":true
+            }),
+        )
+        .await;
+        assert_eq!(broken["isError"], true, "{broken}");
+        let error = &broken["structuredContent"]["error"];
+        assert_eq!(
+            (&error["file"], &error["line"]),
+            (&json!("main.py"), &json!(2))
+        );
+        assert!(repository.list_models().await.unwrap().is_empty());
+        assert_eq!(
+            call("draft.save", json!({"model_id":"block"})).await["isError"],
+            true
+        );
+
+        let missed = call(
+            "draft.change",
+            json!({"model_id":"block","edits":[{"path":"main.py","old_text":"nope","new_text":""}]}),
+        )
+        .await;
+        assert_eq!(
+            missed["structuredContent"]["error"]["code"],
+            "edit_not_applied"
+        );
+
+        let fixed = call(
+            "draft.change",
+            json!({
+                "model_id":"block",
+                "edits":[{"path":"main.py","old_text":"fillet(9)","new_text":"fillet(1)"}],
+                "looks":[]
+            }),
+        )
+        .await;
+        assert_eq!(fixed["structuredContent"]["state"], "ok", "{fixed}");
+        let work: Value = serde_json::from_str(
+            read("faktory://models/block/work").await["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            work["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|step| step["state"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["ok", "failed", "ok"]
+        );
+        let glb = read(work["steps"][2]["models"][0]["uri"].as_str().unwrap()).await;
+        assert!(glb["blob"].as_str().unwrap().starts_with("Z2xURg"));
+        let look = read(work["steps"][0]["looks"][0]["uri"].as_str().unwrap()).await;
+        assert!(look["blob"].as_str().unwrap().starts_with("iVBOR"));
+        let file = read("faktory://models/block/work/files/main.py").await;
+        assert!(file["text"].as_str().unwrap().contains("fillet(1)"));
+
+        let saved = call("draft.save", json!({"model_id":"block","wait_seconds":0})).await;
+        assert_ne!(saved["isError"], true, "{saved}");
+        let model = repository.get_model("block").await.unwrap().record;
+        assert_eq!(model.name, "Block");
+        assert_eq!(model.desired_source_revision, work["steps"][2]["revision"]);
+
+        let asked = call(
+            "request.create",
+            json!({"model_id":"block","text":"Make it taller","part":"primary"}),
+        )
+        .await;
+        assert_ne!(asked["isError"], true, "{asked}");
+        let open: Value = serde_json::from_str(
+            read("faktory://models/block/open").await["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(open["requests"][0]["text"], "Make it taller");
+        assert_eq!(open["draft"], Value::Null);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn resources_discover_canonical_files_and_reject_aliases() {
         let repository = Repository::new(Arc::new(InMemoryObjectStore::default()));
         let model = repository
@@ -1798,6 +2413,11 @@ mod tests {
                 "faktory://models/{model_id}",
                 "faktory://models/{model_id}/project",
                 "faktory://models/{model_id}/open",
+                "faktory://models/{model_id}/work",
+                "faktory://models/{model_id}/work/files/{path}",
+                "faktory://models/{model_id}/work/steps/{step}/outputs/{output_id}/model.glb",
+                "faktory://models/{model_id}/work/steps/{step}/looks/{look}",
+                "faktory://models/{model_id}/requests",
                 "faktory://models/{model_id}/files",
                 "faktory://models/{model_id}/files/{path}",
                 "faktory://models/{model_id}/revisions/{revision}/files/{path}",

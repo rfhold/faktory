@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "faktory-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2435,7 +2435,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 [[package]]
 name = "mcp"
 version = "0.3.0"
-source = "git+https://git.holdenitdown.net/rfhold/waltr.git?tag=v0.3.1#8dd2a558be902d976d1d6ed34b389afd37fc2a08"
+source = "git+https://git.holdenitdown.net/rfhold/waltr.git?tag=v0.3.12#af5f50209f50dc3a74dfdb1d71cd2a24aa910dfb"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -2470,7 +2470,7 @@ dependencies = [
 [[package]]
 name = "mcp-macros"
 version = "0.3.0"
-source = "git+https://git.holdenitdown.net/rfhold/waltr.git?tag=v0.3.1#8dd2a558be902d976d1d6ed34b389afd37fc2a08"
+source = "git+https://git.holdenitdown.net/rfhold/waltr.git?tag=v0.3.12#af5f50209f50dc3a74dfdb1d71cd2a24aa910dfb"
 dependencies = [
  "proc-macro2",
  "quote",

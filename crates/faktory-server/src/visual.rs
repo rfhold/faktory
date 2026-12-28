@@ -91,6 +91,42 @@ pub struct VisualCamera {
     pub orthographic_scale: f64,
 }
 
+const LOOK_FIELD_OF_VIEW: f64 = 30.0;
+
+impl VisualCamera {
+    /// Frame source-space bounds from an angle. Azimuth 0 looks at the front, 90 at the right.
+    #[must_use]
+    pub fn look(azimuth: f64, elevation: f64, min: [f64; 3], max: [f64; 3]) -> Self {
+        let (sin_a, cos_a) = azimuth.to_radians().sin_cos();
+        let (sin_e, cos_e) = elevation.to_radians().sin_cos();
+        let toward = [sin_a * cos_e, -cos_a * cos_e, sin_e];
+        let right = [cos_a, sin_a, 0.0];
+        let up = [-sin_e * sin_a, sin_e * cos_a, cos_e];
+        let center: [f64; 3] = std::array::from_fn(|i| f64::midpoint(min[i], max[i]));
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0].mul_add(b[0], a[1].mul_add(b[1], a[2] * b[2]));
+        let tangent = (LOOK_FIELD_OF_VIEW / 2.0).to_radians().tan();
+        let aspect = f64::from(PROJECTION_WIDTH) / f64::from(PROJECTION_HEIGHT);
+        let distance = (0..8_u8).fold(1e-3, |distance: f64, corner| {
+            let point: [f64; 3] = std::array::from_fn(|i| {
+                (if corner >> i & 1 == 1 { max[i] } else { min[i] }) - center[i]
+            });
+            let across = dot(point, right).abs() / aspect;
+            let needed = across.max(dot(point, up).abs()) / tangent + dot(point, toward);
+            distance.max(needed)
+        }) * 1.1;
+        let (sin_y, cos_y) = (azimuth / 2.0).to_radians().sin_cos();
+        let (sin_x, cos_x) = (elevation / 2.0).to_radians().sin_cos();
+        Self {
+            target: [center[0], center[2], -center[1]],
+            rotation: [-cos_y * sin_x, sin_y * cos_x, sin_y * sin_x, cos_y * cos_x],
+            projection: VisualProjection::Perspective,
+            distance,
+            field_of_view_degrees: LOOK_FIELD_OF_VIEW,
+            orthographic_scale: 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VisualProjection {
@@ -319,6 +355,36 @@ impl VisualCoordinator {
         result
     }
 
+    /// Render one uncached picture from an explicit camera.
+    pub async fn render_look(
+        &self,
+        glb: Bytes,
+        camera: VisualCamera,
+    ) -> Result<Bytes, VisualRendererError> {
+        let _admission = self
+            .admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| VisualRendererError::Unavailable)?;
+        let _concurrency =
+            tokio::time::timeout(self.wait_timeout, self.concurrency.clone().acquire_owned())
+                .await
+                .map_err(|_| VisualRendererError::Unavailable)?
+                .map_err(|_| VisualRendererError::Unavailable)?;
+        let spec = VisualRenderSpec::View {
+            recipe: VISUAL_RECIPE,
+            camera,
+        };
+        let result = tokio::time::timeout(self.wait_timeout, self.renderer.render(glb, spec))
+            .await
+            .map_err(|_| VisualRendererError::Unavailable)??;
+        validate_result(result, false)?
+            .images
+            .pop()
+            .map(|(_, image)| image)
+            .ok_or(VisualRendererError::InvalidResponse)
+    }
+
     pub async fn render_view(
         &self,
         identity: ViewRenderIdentity,
@@ -462,6 +528,44 @@ mod tests {
             .expect("visual pixmap");
         pixmap.fill(resvg::tiny_skia::Color::WHITE);
         Bytes::from(pixmap.encode_png().expect("visual PNG"))
+    }
+
+    #[test]
+    fn look_camera_faces_the_requested_side_and_frames_the_bounds() {
+        let turn = |[x, y, z, w]: [f64; 4], v: [f64; 3]| -> [f64; 3] {
+            let t = [
+                2.0 * (y * v[2] - z * v[1]),
+                2.0 * (z * v[0] - x * v[2]),
+                2.0 * (x * v[1] - y * v[0]),
+            ];
+            [
+                v[0] + w * t[0] + y * t[2] - z * t[1],
+                v[1] + w * t[1] + z * t[0] - x * t[2],
+                v[2] + w * t[2] + x * t[1] - y * t[0],
+            ]
+        };
+        // Source directions toward the camera, in the renderer's (x, z, -y) axes.
+        for (azimuth, elevation, toward) in [
+            (0.0, 0.0, [0.0, 0.0, 1.0]),
+            (90.0, 0.0, [1.0, 0.0, 0.0]),
+            (180.0, 0.0, [0.0, 0.0, -1.0]),
+            (0.0, 90.0, [0.0, 1.0, 0.0]),
+            (0.0, -90.0, [0.0, -1.0, 0.0]),
+        ] {
+            let camera =
+                VisualCamera::look(azimuth, elevation, [0.0, 0.0, 0.0], [40.0, 20.0, 10.0]);
+            let actual = turn(camera.rotation, [0.0, 0.0, 1.0]);
+            for axis in 0..3 {
+                assert!(
+                    (actual[axis] - toward[axis]).abs() < 1e-9,
+                    "{azimuth} {elevation} {actual:?}"
+                );
+            }
+            assert!((camera.target[0] - 20.0).abs() < 1e-9);
+            assert!((camera.target[1] - 5.0).abs() < 1e-9);
+            assert!((camera.target[2] + 10.0).abs() < 1e-9);
+            assert!(camera.distance > 20.0 && camera.distance < 200.0);
+        }
     }
 
     fn response_json(names: &[&str]) -> String {

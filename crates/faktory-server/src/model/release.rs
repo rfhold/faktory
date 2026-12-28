@@ -262,6 +262,17 @@ impl Repository {
             .await
     }
 
+    pub(crate) async fn resolve_draft_closure(
+        &self,
+        root_model_id: &str,
+        root: ProjectBundle,
+    ) -> Result<Vec<ResolvedProject>, RepositoryError> {
+        validate_model_id(root_model_id)?;
+        let root_revision = root.digest()?;
+        self.resolve_closure_from_root(root_model_id, &root_revision, root)
+            .await
+    }
+
     pub(crate) async fn validate_project_closure(
         &self,
         root_model_id: &str,

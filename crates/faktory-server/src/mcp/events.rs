@@ -1,0 +1,157 @@
+//! Live notices about models, drafts and requests.
+
+use std::time::Duration;
+
+use mcp::{McpEventDefinition, McpEventList, McpEventMessage, McpEventStreamRequest};
+use tokio::{sync::Semaphore, time::Instant};
+
+use super::{
+    Deserialize, FaktoryMcp, ServerContext, ServerError, ServerResult, Value, json,
+    model_id_property, uniform,
+};
+
+static STREAMS: Semaphore = Semaphore::const_new(32);
+const LIFETIME: Duration = Duration::from_mins(5);
+const HEARTBEAT: Duration = Duration::from_secs(15);
+const EVENTS: [(&str, Option<&str>, &str); 4] = [
+    (
+        "faktory.changed",
+        None,
+        "Any model, draft or request changed.",
+    ),
+    (
+        "model.changed",
+        Some("model"),
+        "A saved model was created, renamed, edited, rendered or deleted.",
+    ),
+    (
+        "work.changed",
+        Some("work"),
+        "A draft started building, built, failed, was saved or was discarded.",
+    ),
+    (
+        "request.changed",
+        Some("request"),
+        "Someone asked for a change to a model, or a request was answered.",
+    ),
+];
+
+pub(super) fn list() -> McpEventList {
+    let object = |value: Value| value.as_object().cloned();
+    McpEventList {
+        events: EVENTS
+            .iter()
+            .map(|(name, _, description)| McpEventDefinition {
+                name: (*name).into(),
+                description: Some(format!(
+                    "{description} Read the linked resource for details. Replays up to 512 recent notices from a cursor; after a truncated start, read again."
+                )),
+                input_schema: object(json!({
+                    "type":"object","properties":{"model_id":model_id_property()},
+                    "additionalProperties":false
+                })),
+                payload_schema: object(json!({
+                    "type":"object","required":["kind","model_id","uri"],
+                    "properties":{
+                        "kind":{"enum":["model","work","request"]},
+                        "model_id":{"type":"string"},"uri":{"type":"string"},
+                        "state":{"type":"string"},"revision":{"type":"string"},
+                        "step":{"type":"integer"},"note":{"type":"string"}
+                    }
+                })),
+                delivery: Some(vec!["push".into()]),
+            })
+            .collect(),
+        next_cursor: None,
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Filter {
+    model_id: Option<String>,
+}
+
+pub(super) async fn stream(
+    server: FaktoryMcp,
+    request: McpEventStreamRequest,
+    context: ServerContext,
+) -> ServerResult<()> {
+    let invalid = || ServerError::invalid_params("invalid event stream arguments");
+    let (name, kind, _) = EVENTS
+        .iter()
+        .find(|(name, _, _)| *name == request.name)
+        .ok_or_else(invalid)?;
+    if request.max_age_ms.is_some() {
+        return Err(invalid());
+    }
+    let filter: Filter =
+        serde_json::from_value(Value::Object(request.arguments.unwrap_or_default()))
+            .map_err(|_| invalid())?;
+    let _permit = STREAMS
+        .try_acquire()
+        .map_err(|_| ServerError::internal("event stream capacity exhausted"))?;
+    let deadline = Instant::now() + LIFETIME;
+    let changes = server.repository.changes();
+    let mut latest = changes.subscribe();
+    let (mut sequence, truncated) = changes.resume(request.cursor.as_deref());
+    send(
+        &context,
+        McpEventMessage::Active {
+            cursor: Some(changes.cursor(sequence)),
+            truncated,
+        },
+    )
+    .await?;
+    loop {
+        latest.borrow_and_update();
+        for change in changes.since(sequence) {
+            sequence = change.sequence;
+            let shown = change.data["kind"].as_str();
+            if kind.is_some() && shown != *kind
+                || filter
+                    .model_id
+                    .as_ref()
+                    .is_some_and(|id| *id != change.model_id)
+            {
+                continue;
+            }
+            let mut data = change.data.clone();
+            let base = uniform::model_uri(&change.model_id);
+            data["uri"] = json!(match shown {
+                Some("work") => format!("{base}/work"),
+                Some("request") => format!("{base}/requests"),
+                _ => base,
+            });
+            let cursor = changes.cursor(sequence);
+            send(
+                &context,
+                McpEventMessage::Event {
+                    event_id: cursor.clone(),
+                    name: (*name).into(),
+                    timestamp: change.at,
+                    data,
+                    cursor: Some(cursor),
+                },
+            )
+            .await?;
+        }
+        tokio::select! {
+            () = context.cancelled() => return Ok(()),
+            () = tokio::time::sleep_until(deadline) => return Ok(()),
+            waited = tokio::time::timeout(HEARTBEAT, latest.changed()) => {
+                if waited.is_err() {
+                    let cursor = Some(changes.cursor(sequence));
+                    send(&context, McpEventMessage::Heartbeat { cursor }).await?;
+                }
+            }
+        }
+    }
+}
+
+async fn send(context: &ServerContext, message: McpEventMessage) -> ServerResult<()> {
+    tokio::time::timeout(Duration::from_secs(10), context.event(message))
+        .await
+        .map_err(|_| ServerError::internal("event stream expired"))?
+        .map_err(|_| ServerError::internal("event stream closed"))
+}

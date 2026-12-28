@@ -23,9 +23,15 @@ use tokio::{
 use crate::model::{
     GeometryFactsRecord, ModelOutputSummaryRecord, OutputManifest, Page, RenderedModelOutput,
     RenderedOutput, Repository, RepositoryError, ShadedProjectionImages, TechnicalProjection,
-    TechnicalProjectionImages, validate_geometry_facts, validate_output_summaries,
+    TechnicalProjectionImages, release::ResolvedProject, validate_geometry_facts,
+    validate_output_summaries,
 };
 use crate::visual::{UnavailableVisualRenderer, VisualCoordinator, VisualRendererError};
+
+mod inspect;
+pub(crate) use inspect::{
+    Failures, InspectError, Inspection, Inspector, Look, summary as failure_summary,
+};
 
 pub(crate) const PROJECTION_WIDTH: u32 = 640;
 pub(crate) const PROJECTION_HEIGHT: u32 = 480;
@@ -374,6 +380,7 @@ pub struct RenderQueue {
     admitted: Arc<Mutex<HashMap<RenderJob, usize>>>,
     repository: Repository,
     visual: VisualCoordinator,
+    inspector: Inspector,
     feeder: Arc<Mutex<Option<AbortHandle>>>,
     #[cfg(test)]
     worker: AbortHandle,
@@ -443,6 +450,13 @@ impl RenderQueue {
         let worker_repository = repository.clone();
         let worker_visual = visual.clone();
         let worker_execution = execution.clone();
+        let inspector = Inspector::new(
+            repository.clone(),
+            config.clone(),
+            execution.clone(),
+            visual.clone(),
+        );
+        let worker_failures = inspector.failures.clone();
         let worker = tokio::spawn(async move {
             loop {
                 let Ok(permit) = semaphore.clone().acquire_owned().await else {
@@ -456,9 +470,10 @@ impl RenderQueue {
                 let admitted = worker_admitted.clone();
                 let visual = worker_visual.clone();
                 let execution = worker_execution.clone();
+                let failures = worker_failures.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    run_job(&repository, &config, &visual, &job, &execution).await;
+                    run_job(&repository, &config, &visual, &job, &execution, &failures).await;
                     let mut admitted = admitted
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -483,6 +498,7 @@ impl RenderQueue {
             admitted,
             repository,
             visual,
+            inspector,
             feeder: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             worker,
@@ -492,6 +508,10 @@ impl RenderQueue {
     #[must_use]
     pub fn visual(&self) -> VisualCoordinator {
         self.visual.clone()
+    }
+
+    pub(crate) const fn inspector(&self) -> &Inspector {
+        &self.inspector
     }
 
     pub async fn reserve(&self) -> Result<RenderReservation, RepositoryError> {
@@ -548,18 +568,20 @@ impl RenderQueue {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_job(
     repository: &Repository,
     config: &RenderConfig,
     visual: &VisualCoordinator,
     job: &RenderJob,
     execution: &Arc<Semaphore>,
+    failures: &Failures,
 ) {
     if !claim_render(repository, job).await {
         return;
     }
     let result = match execution.clone().acquire_owned().await {
-        Ok(_permit) => render(repository, config, visual, job).await,
+        Ok(_permit) => render(repository, config, visual, job, failures).await,
         Err(_) => Err("render capacity unavailable"),
     };
     persist_terminal(repository, job, &result).await;
@@ -642,7 +664,9 @@ async fn render(
     config: &RenderConfig,
     visual: &VisualCoordinator,
     job: &RenderJob,
+    failures: &Failures,
 ) -> Result<RenderedOutput, &'static str> {
+    failures.clear(&job.model_id);
     let directory = tempfile::tempdir().map_err(|_| "temporary storage unavailable")?;
     let (project_root, entrypoint, dependency_root) =
         materialize_render_inputs(repository, directory.path(), job).await?;
@@ -654,6 +678,7 @@ async fn render(
         .arg(&entrypoint)
         .arg(&dependency_root)
         .arg(&output_root)
+        .env(inspect::DIAGNOSTIC_ENV, directory.path().join("diagnostic"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -665,9 +690,15 @@ async fn render(
         status.map_err(|_| "renderer could not run")?
     } else {
         terminate_renderer(&mut child).await;
+        failures.record(&job.model_id, &job.revision, inspect::timed_out(config));
         return Err("render timed out");
     };
     if !status.success() {
+        failures.record(
+            &job.model_id,
+            &job.revision,
+            inspect::read_diagnostic(&directory.path().join("diagnostic")).await,
+        );
         return Err("renderer rejected source");
     }
     read_rendered_bundle(&output_root, config.max_output_bytes, visual).await
@@ -796,7 +827,6 @@ fn checked_bundle_total(total: u64, file_size: u64) -> Option<u64> {
         .filter(|total| *total <= MAX_BUNDLE_BYTES)
 }
 
-#[allow(clippy::too_many_lines)]
 async fn materialize_render_inputs(
     repository: &Repository,
     staging_root: &Path,
@@ -806,9 +836,18 @@ async fn materialize_render_inputs(
         .resolve_project_closure(&job.model_id, &job.revision)
         .await
         .map_err(|_| "model dependency closure unavailable")?;
+    materialize_closure(staging_root, &job.model_id, closure).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn materialize_closure(
+    staging_root: &Path,
+    model_id: &str,
+    closure: Vec<ResolvedProject>,
+) -> Result<(PathBuf, String, PathBuf), &'static str> {
     let project = closure
         .iter()
-        .find(|item| item.identity.model_id == job.model_id)
+        .find(|item| item.identity.model_id == model_id)
         .ok_or("project unavailable")?
         .project
         .clone();
@@ -865,7 +904,7 @@ async fn materialize_render_inputs(
             .await
             .map_err(|()| "model dependency closure unavailable")?;
         }
-        if !exported && resolved.identity.model_id == job.model_id {
+        if !exported && resolved.identity.model_id == model_id {
             materialize_file(
                 &dependency_root,
                 &format!("{package}/__init__.py"),
@@ -878,7 +917,7 @@ async fn materialize_render_inputs(
     }
     let manifest = DependencyManifest {
         format: "faktory-model-dependencies-v1",
-        root_model_id: &job.model_id,
+        root_model_id: model_id,
         nodes: closure
             .iter()
             .map(|item| DependencyNode {
@@ -2280,6 +2319,7 @@ mod tests {
                 model_id: model.id,
                 revision: model.desired_source_revision,
             },
+            &Failures::default(),
         )
         .await
         .expect("render outputs");
@@ -2334,6 +2374,7 @@ mod tests {
                 model_id: model.id,
                 revision: model.desired_source_revision,
             },
+            &Failures::default(),
         )
         .await
         .expect("consume Python worker bundle");
@@ -2408,6 +2449,7 @@ mod tests {
                 revision: edited.desired_source_revision,
             },
             &Arc::new(Semaphore::new(1)),
+            &Failures::default(),
         )
         .await;
 
@@ -2890,7 +2932,7 @@ mod tests {
         };
 
         assert_eq!(
-            render(&repository, &config, &visual(), &job).await,
+            render(&repository, &config, &visual(), &job, &Failures::default()).await,
             Err("render timed out")
         );
         let pid = tokio::fs::read_to_string(&pid_path)

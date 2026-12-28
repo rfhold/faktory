@@ -358,11 +358,32 @@ pub struct EditedModel {
     pub source_changed: bool,
 }
 
+const MAX_MODEL_REQUESTS: usize = 64;
+
+/// A change someone asked for while looking at a model.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct ModelRequest {
+    pub id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+}
+
+fn requests_key(model_id: &str) -> String {
+    format!("requests/{model_id}.json")
+}
+
 #[derive(Clone, Debug)]
 pub struct Repository {
     store: Arc<dyn ObjectStore>,
     mutations: Arc<Mutex<()>>,
     degraded: Arc<AtomicBool>,
+    changes: crate::changes::Changes,
 }
 
 impl Repository {
@@ -372,7 +393,57 @@ impl Repository {
             store,
             mutations: Arc::new(Mutex::new(())),
             degraded: Arc::new(AtomicBool::new(false)),
+            changes: crate::changes::Changes::default(),
         }
+    }
+
+    pub(crate) const fn changes(&self) -> &crate::changes::Changes {
+        &self.changes
+    }
+
+    /// Notes from people about a model, kept apart from its immutable project history.
+    pub(crate) async fn model_requests(
+        &self,
+        model_id: &str,
+    ) -> Result<Vec<ModelRequest>, RepositoryError> {
+        validate_model_id(model_id)?;
+        match self
+            .load_json::<Vec<ModelRequest>>(&requests_key(model_id))
+            .await
+        {
+            Ok((requests, _)) => Ok(requests),
+            Err(RepositoryError::NotFound) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn change_requests<T>(
+        &self,
+        model_id: &str,
+        change: impl FnOnce(&mut Vec<ModelRequest>) -> Result<T, RepositoryError> + Send,
+    ) -> Result<T, RepositoryError> {
+        validate_model_id(model_id)?;
+        let _guard = self.mutations.lock().await;
+        let key = requests_key(model_id);
+        let (mut requests, condition) = match self.load_json::<Vec<ModelRequest>>(&key).await {
+            Ok((requests, etag)) => (requests, PutCondition::Matches(etag)),
+            Err(RepositoryError::NotFound) => (Vec::new(), PutCondition::Absent),
+            Err(error) => return Err(error),
+        };
+        let value = change(&mut requests)?;
+        while requests.len() > MAX_MODEL_REQUESTS {
+            let Some(done) = requests
+                .iter()
+                .position(|request| request.done_at.is_some())
+            else {
+                return Err(RepositoryError::Invalid);
+            };
+            requests.remove(done);
+        }
+        self.put_json(&key, &requests, condition).await?;
+        self.changes
+            .push(model_id, serde_json::json!({"kind":"request"}));
+        Ok(value)
     }
 
     pub async fn ready(&self) -> Result<(), RepositoryError> {
@@ -450,6 +521,17 @@ impl Repository {
                 self.require_unpublished(model_id).await?;
             }
             StoredModel::Deleted { .. } => return Err(RepositoryError::Conflict),
+        }
+        self.changes.push(
+            model_id,
+            serde_json::json!({"kind":"model","state":"DELETED"}),
+        );
+        let requests = requests_key(model_id);
+        if let Ok(object) = self.store.get(&requests).await {
+            match self.store.delete(&requests, &object.etag).await {
+                Ok(()) | Err(StorageError::NotFound) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         let prefix = format!("models/{model_id}/");
         let releases = format!("{prefix}releases/");
@@ -1314,6 +1396,12 @@ impl Repository {
     ) -> Result<(), RepositoryError> {
         self.put_json(&model_key(&record.id), record, condition)
             .await?;
+        self.changes.push(
+            &record.id,
+            serde_json::json!({
+                "kind":"model","state":record.render_state,"revision":record.desired_source_revision
+            }),
+        );
         Ok(())
     }
 

@@ -1,5 +1,7 @@
 //! MCP tools over the same repository and render queue.
 
+mod drafts;
+mod events;
 mod skills;
 mod uniform;
 mod workspace;
@@ -42,6 +44,7 @@ pub struct FaktoryMcp {
     visual: VisualCoordinator,
     prints: crate::print::PrintLinks,
     catalog: Arc<mcp::skills::SkillCatalog>,
+    workshop: drafts::Workshop,
 }
 
 impl FaktoryMcp {
@@ -59,6 +62,7 @@ impl FaktoryMcp {
             visual,
             prints: crate::print::PrintLinks::new(public_base_url)?,
             catalog: Arc::new(catalog),
+            workshop: drafts::Workshop::default(),
         })
     }
 
