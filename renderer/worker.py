@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import io
 import json
 import math
 import os
@@ -26,6 +27,7 @@ from OCP.BRepLib import BRepLib
 from OCP.HLRAlgo import HLRAlgo_Projector
 from OCP.HLRBRep import HLRBRep_Algo, HLRBRep_HLRToShape
 from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+from renderer import diagnostics, inspection
 from renderer import faktory_design as _design_package
 from renderer.drawing import render_figure, render_page
 from renderer.faktory_design import v1 as _design_v1
@@ -43,6 +45,8 @@ MAX_INSTRUCTIONS_BYTES: Final = 8 * 1024 * 1024
 MAX_DEPENDENCY_MODELS: Final = 64
 MAX_DEPENDENCY_DEPTH: Final = 8
 MAX_PACKAGE_SOURCE_BYTES: Final = 64 * 1024 * 1024
+MAX_REQUEST_BYTES: Final = 64 * 1024
+MAX_PRINTED: Final = 8 * 1024
 MODEL_ID: Final = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 REVISION: Final = re.compile(r"^[0-9a-f]{64}$")
 PROJECTIONS: Final = (
@@ -298,7 +302,15 @@ def _imports_allowed(
 def _parse_source(path: Path, package: str, allowed: set[str]) -> bool:
     source = path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(path))
-    return _imports_allowed(tree, package, allowed)
+    if _imports_allowed(tree, package, allowed):
+        return True
+    imports = sorted(item.split(".")[-1] for item in allowed)
+    diagnostics.record_message(
+        "An import is not allowed. Project code can import its own files, installed "
+        f"libraries and declared dependencies from faktory_models ({', '.join(imports)}).",
+        path.name,
+    )
+    return False
 
 
 def _load_dependency_manifest(
@@ -464,7 +476,8 @@ def _validate_sources(
             module_package = ".".join(relative.parts[:-1])
             if not _parse_source(path, module_package, project_allowed):
                 return "invalid_project_source", None
-    except (OSError, RuntimeError, SyntaxError, UnicodeError, ValueError):
+    except (OSError, RuntimeError, SyntaxError, UnicodeError, ValueError) as error:
+        diagnostics.record(error, project_root)
         return "invalid_project_source", None
     return None, project_allowed
 
@@ -718,7 +731,8 @@ def _normalize_result(result: object) -> tuple[str | None, Design | None]:
             if len(outputs) != len(result.outputs):
                 return "invalid_design", None
             normalized = Design(outputs, instructions=result.instructions)
-        except BaseException:
+        except BaseException as error:
+            diagnostics.record(error)
             return "invalid_design", None
         return None, normalized
     if isinstance(result, cq.Assembly):
@@ -730,9 +744,29 @@ def _normalize_result(result: object) -> tuple[str | None, Design | None]:
     return None, Design([Output("primary", role, result, primary=True)])
 
 
+class _Printed(io.TextIOBase):
+    """Keep the start of what project code prints."""
+
+    def __init__(self) -> None:
+        self.text = ""
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, value: str) -> int:
+        self.text += value[: MAX_PRINTED - len(self.text)]
+        return len(value)
+
+
+_printed = _Printed()
+
+
 def _load_outputs(
     project_root: Path, source_path: Path, dependency_root: Path
 ) -> tuple[str | None, Design | None]:
+    global _printed
+    _printed = _Printed()
+    diagnostics.reset()
     try:
         source = source_path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
@@ -746,13 +780,13 @@ def _load_outputs(
 
     try:
         code = compile(source, str(source_path), "exec")
-        with open(os.devnull, "w", encoding="utf-8") as devnull:
-            with contextlib.redirect_stdout(devnull), contextlib.redirect_stderr(devnull):
-                with _execution_environment(
-                    project_root, dependency_root, source_path
-                ) as namespace:
-                    exec(code, namespace)
-    except BaseException:
+        with contextlib.redirect_stdout(_printed), contextlib.redirect_stderr(_printed):
+            with _execution_environment(
+                project_root, dependency_root, source_path
+            ) as namespace:
+                exec(code, namespace)
+    except BaseException as error:
+        diagnostics.record(error, project_root, dependency_root)
         return "source_execution_failed", None
 
     if "result" not in namespace:
@@ -897,7 +931,10 @@ def _render_output(
             size, dict
         ) or not all(_valid_number(size[axis]) for axis in ("x", "y", "z")):
             raise ValueError("invalid geometry facts")
-    except BaseException:
+    except BaseException as error:
+        diagnostics.record_message(
+            f"Output {output.output_id}: {diagnostics.HINTS['geometry_failed']} ({error})"
+        )
         return "geometry_failed", None
 
     projection_root = output_root / "projections"
@@ -931,7 +968,8 @@ def _render_output(
                     return "invalid_svg", None
             if name == "isometric":
                 preview_path.write_text(svg, encoding="utf-8")
-        except BaseException:
+        except BaseException as error:
+            diagnostics.record_message(f"Output {output.output_id}, {name} view: {error}")
             return "svg_export_failed", None
         if not _validate_svg(projection_path):
             return "invalid_svg", None
@@ -1014,7 +1052,8 @@ def render(
             if len(svg.encode("utf-8")) > MAX_INSTRUCTIONS_BYTES:
                 raise ValueError("instructions too large")
             path.write_text(svg, encoding="utf-8")
-        except BaseException:
+        except BaseException as error:
+            diagnostics.record_message(f"Instruction sheet {page}: {error}")
             _remove_output_tree(temporary_root)
             return "svg_export_failed"
         if not _validate_svg(path):
@@ -1041,16 +1080,209 @@ def render(
     return None
 
 
+def _export_glb(assembly: cq.Assembly, path: Path) -> bool:
+    _stabilize_assembly_names(assembly)
+    with open(os.devnull, "w", encoding="utf-8") as devnull:
+        with contextlib.redirect_stdout(devnull), contextlib.redirect_stderr(devnull):
+            exported = exportGLTF(assembly, str(path), binary=True)
+    return (
+        exported is not False
+        and _regular_file_within_limit(path, MAX_GLB_BYTES) is True
+        and _validate_glb(path)
+    )
+
+
+def _figure(output: Output) -> str:
+    drawing = output.drawing
+    if drawing is None:
+        raise inspection.RequestError(f"output {output.output_id} has no drawing")
+    compound = inspection.as_assembly(output.geometry).toCompound()
+    _, towards, right = next(
+        item
+        for item in PROJECTIONS
+        if ("iso" if item[0] == "isometric" else item[0]) == drawing.view
+    )
+    paths, _ = _project(compound, towards, right)
+    return render_figure(drawing, compound, paths)
+
+
+def _take_look(
+    root: Path, index: int, look: object, design: Design, shapes: inspection.Shapes
+) -> dict[str, object]:
+    allowed = {
+        "output", "targets", "hide", "angle", "azimuth", "elevation", "cut", "style", "sheet",
+    }
+    if not isinstance(look, dict) or not set(look) <= allowed:
+        raise inspection.RequestError(f"a look accepts {', '.join(sorted(allowed))}")
+    outputs = {output.output_id: output for output in design.outputs}
+    primary = next(output.output_id for output in design.outputs if output.primary)
+    look = {"output": primary, **look}
+    style = "sheet" if "sheet" in look else look.get("style", "shaded")
+    svg = root / f"{index}.svg"
+    if style == "sheet":
+        page = look["sheet"]
+        if type(page) is not int or not 1 <= page <= len(design.sheets):
+            raise inspection.RequestError(f"this design has {len(design.sheets)} sheets")
+        sheet = design.sheets[page - 1]
+        figures = {key: _figure(outputs[key]) for key, _ in sheet.drawings}
+        svg.write_text(render_sheet(sheet, figures, page), encoding="utf-8")
+        return {"file": svg.name}
+    if style == "drawing":
+        if look["output"] not in outputs:
+            raise inspection.RequestError(f"no output named {look['output']}")
+        svg.write_text(render_page(_figure(outputs[look["output"]])), encoding="utf-8")
+        return {"file": svg.name}
+    if style not in ("shaded", "lines"):
+        raise inspection.RequestError("style must be shaded, lines or drawing")
+    azimuth, elevation = inspection.direction(look)
+    assembly = inspection.look_assembly(shapes, look)
+    compound = assembly.toCompound()
+    result: dict[str, object] = {
+        "azimuth": azimuth,
+        "elevation": elevation,
+        "bounds": inspection.bounds(compound),
+    }
+    if style == "lines":
+        paths, box = _project(compound, *inspection.camera_axes(azimuth, elevation))
+        svg.write_text(_get_svg(paths, box), encoding="utf-8")
+        return {**result, "file": svg.name}
+    glb = root / f"{index}.glb"
+    if not _export_glb(assembly, glb):
+        raise inspection.RequestError("this look could not be exported")
+    return {**result, "file": glb.name}
+
+
+def _attempt(action) -> dict[str, object]:
+    try:
+        return action()
+    except inspection.RequestError as error:
+        return {"error": inspection.write_failure(error)}
+    except Exception as error:
+        return {"error": f"The geometry kernel failed: {inspection.write_failure(error)}"}
+
+
+def inspect(
+    project_root: Path,
+    entrypoint: Path,
+    dependency_root: Path,
+    output_root: Path,
+    request_file: Path,
+) -> str | None:
+    """Load a design once, then answer looks and measurements about it."""
+    path_error, project_root, source_path, dependency_root, output_root = _validate_paths(
+        project_root, entrypoint, dependency_root, output_root
+    )
+    if path_error is not None:
+        return path_error
+    assert project_root is not None
+    assert source_path is not None
+    assert dependency_root is not None
+    assert output_root is not None
+    try:
+        if _regular_file_within_limit(request_file, MAX_REQUEST_BYTES) is not True:
+            return "invalid_request"
+        request = json.loads(request_file.read_text(encoding="utf-8"))
+        looks = request.get("looks", [])
+        measures = request.get("measures", [])
+        if (
+            not isinstance(looks, list)
+            or not isinstance(measures, list)
+            or len(looks) > inspection.MAX_LOOKS
+            or len(measures) > inspection.MAX_MEASURES
+        ):
+            return "invalid_request"
+    except (AttributeError, OSError, ValueError):
+        return "invalid_request"
+
+    error, design = _load_outputs(project_root, source_path, dependency_root)
+    if error is not None or design is None:
+        return error
+    looks_root = output_root / "looks"
+    try:
+        looks_root.mkdir(parents=True)
+        shapes = inspection.Shapes({o.output_id: o.geometry for o in design.outputs})
+        outputs = []
+        total = 0
+        for output in design.outputs:
+            assembly = inspection.as_assembly(output.geometry)
+            _stabilize_assembly_names(assembly)
+            compound = assembly.toCompound()
+            box = inspection.bounds(compound)
+            facts = {
+                "volume_cubic_millimeters": compound.Volume(),
+                "size_millimeters": {
+                    axis: box["max"][i] - box["min"][i] for i, axis in enumerate("xyz")
+                },
+            }
+            if not all(
+                _valid_number(value)
+                for value in (
+                    facts["volume_cubic_millimeters"],
+                    *facts["size_millimeters"].values(),
+                )
+            ):
+                diagnostics.record_message(
+                    f"Output {output.output_id}: {diagnostics.HINTS['geometry_failed']}"
+                )
+                return "geometry_failed"
+            glb = output_root / f"{output.output_id}.glb"
+            if not _export_glb(assembly, glb):
+                diagnostics.record_message(
+                    f"Output {output.output_id}: {diagnostics.HINTS['export_failed']}"
+                )
+                return "export_failed"
+            total += glb.stat().st_size
+            if total > MAX_BUNDLE_BYTES:
+                return "bundle_too_large"
+            named = _attempt(
+                lambda: {"parts": [p.path for p in shapes.parts(output.output_id)]}
+            ).get("parts", [])
+            outputs.append(
+                {
+                    "output_id": output.output_id,
+                    "role": output.role,
+                    "primary": output.primary,
+                    "printable": output.printable,
+                    "drawing": output.drawing is not None,
+                    "valid": bool(compound.isValid()),
+                    "bounds": box,
+                    "parts": named if len(named) > 1 else [],
+                    "facts": facts,
+                }
+            )
+        report = {
+            "format": "faktory-inspection-v1",
+            "outputs": outputs,
+            "sheets": len(design.sheets),
+            "looks": [
+                _attempt(lambda: _take_look(looks_root, i, look, design, shapes))
+                for i, look in enumerate(looks)
+            ],
+            "measures": [_attempt(lambda: inspection.measure(shapes, m)) for m in measures],
+            "printed": _printed.text,
+        }
+        (output_root / "report.json").write_text(
+            json.dumps(report, allow_nan=False, ensure_ascii=False), encoding="utf-8"
+        )
+    except BaseException as error:
+        diagnostics.record_message(f"{type(error).__name__}: {error}")
+        return "geometry_failed"
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if len(args) == 4:
         error = render(*(Path(arg) for arg in args))
     elif len(args) == 6 and args[0] == "export-stl":
         error = export_stl(*(Path(arg) for arg in args[1:5]), args[5])
+    elif len(args) == 6 and args[0] == "inspect":
+        error = inspect(*(Path(arg) for arg in args[1:]))
     else:
         print(f"{ERROR_PREFIX}invalid_arguments", file=sys.stderr)
         return 2
     if error is not None:
+        diagnostics.publish(error, _printed.text)
         print(f"{ERROR_PREFIX}{error}", file=sys.stderr)
         return 1
     return 0
