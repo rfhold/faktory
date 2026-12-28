@@ -84,9 +84,6 @@ pub(super) async fn stream(
         .iter()
         .find(|(name, _, _)| *name == request.name)
         .ok_or_else(invalid)?;
-    if request.max_age_ms.is_some() {
-        return Err(invalid());
-    }
     let filter: Filter =
         serde_json::from_value(Value::Object(request.arguments.unwrap_or_default()))
             .map_err(|_| invalid())?;
@@ -96,7 +93,7 @@ pub(super) async fn stream(
     let deadline = Instant::now() + LIFETIME;
     let changes = server.repository.changes();
     let mut latest = changes.subscribe();
-    let (mut sequence, truncated) = changes.resume(request.cursor.as_deref());
+    let (mut sequence, truncated) = changes.resume(request.cursor.as_deref(), request.max_age_ms);
     send(
         &context,
         McpEventMessage::Active {
