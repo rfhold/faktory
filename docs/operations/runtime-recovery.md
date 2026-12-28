@@ -26,6 +26,8 @@ Startup reconciliation validates model graphs and skips invalid models. `GET /re
 
 After migrations complete, the server accepts only v2 projects. It enumerates authoritative model metadata. Every model in `PENDING` or `RENDERING` returns to `PENDING` and enters the queue once. This rule includes an explicit same-project rerender whose desired and current-successful revisions match. A `FAILED` desired revision does not retry automatically. Operators can use render retry, or an MCP project edit can create new work. Durable compatible model-release rollout records also resume idempotently and can create new desired project revisions.
 
+After the queued renders, startup redraws old sheets. `SHEET_STYLE` in `crates/faktory-server/src/model.rs` numbers the look of drawings and instruction sheets. A current or released revision without a complete set in that style runs through the renderer once, one model at a time. The new sheets go to `sheets/{style}/` beside the originals, and `sheets/{style}/complete.json` makes the set visible. The model's render state, geometry, and original sheets never change. A failed redraw keeps the sheets in use and runs again at the next start. Raise `SHEET_STYLE` with every change to how sheets look.
+
 Missing desired project bundles, missing or corrupt exact releases, invalid dependency closure, and invalid metadata make the affected model unhealthy. Diagnostics remain safe. A current revision is unhealthy if it lacks its manifest, any required artifact, output summaries, or matching facts. Reconciliation must not delete objects, resolve dependencies, change locks, or advance the current-successful revision.
 
 ## Failure Handling

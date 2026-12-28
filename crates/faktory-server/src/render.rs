@@ -21,10 +21,10 @@ use tokio::{
 };
 
 use crate::model::{
-    GeometryFactsRecord, ModelOutputSummaryRecord, OutputManifest, Page, RenderedModelOutput,
-    RenderedOutput, Repository, RepositoryError, ShadedProjectionImages, TechnicalProjection,
-    TechnicalProjectionImages, release::ResolvedProject, validate_geometry_facts,
-    validate_output_summaries,
+    GeometryFactsRecord, ModelOutputSummaryRecord, OutputManifest, Page, RedrawnSheet,
+    RenderedModelOutput, RenderedOutput, Repository, RepositoryError, ShadedProjectionImages,
+    TechnicalProjection, TechnicalProjectionImages, release::ResolvedProject,
+    validate_geometry_facts, validate_output_summaries,
 };
 use crate::visual::{UnavailableVisualRenderer, VisualCoordinator, VisualRendererError};
 
@@ -381,6 +381,7 @@ pub struct RenderQueue {
     repository: Repository,
     visual: VisualCoordinator,
     inspector: Inspector,
+    config: RenderConfig,
     feeder: Arc<Mutex<Option<AbortHandle>>>,
     #[cfg(test)]
     worker: AbortHandle,
@@ -457,6 +458,7 @@ impl RenderQueue {
             visual.clone(),
         );
         let worker_failures = inspector.failures.clone();
+        let queue_config = config.clone();
         let worker = tokio::spawn(async move {
             loop {
                 let Ok(permit) = semaphore.clone().acquire_owned().await else {
@@ -499,6 +501,7 @@ impl RenderQueue {
             repository,
             visual,
             inspector,
+            config: queue_config,
             feeder: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             worker,
@@ -529,10 +532,8 @@ impl RenderQueue {
     pub async fn reconcile(&self, repository: &Repository) -> Result<usize, RepositoryError> {
         let jobs = repository.reconcile().await?;
         let count = jobs.len();
-        if jobs.is_empty() {
-            return Ok(0);
-        }
         let queue = self.clone();
+        let repository = repository.clone();
         let feeder = tokio::spawn(async move {
             for (model_id, revision) in jobs {
                 let Ok(reservation) = queue.reserve().await else {
@@ -540,6 +541,7 @@ impl RenderQueue {
                 };
                 reservation.submit(model_id, revision);
             }
+            queue.redraw_outdated_sheets(&repository).await;
         })
         .abort_handle();
         let previous = self
@@ -551,6 +553,40 @@ impl RenderQueue {
             previous.abort();
         }
         Ok(count)
+    }
+
+    /// Redraws old sheets one model at a time. A failure keeps the sheets that exist.
+    async fn redraw_outdated_sheets(&self, repository: &Repository) {
+        let outdated = match repository.outdated_sheets().await {
+            Ok(outdated) => outdated,
+            Err(error) => {
+                tracing::warn!(
+                    repository.error.kind = error.kind(),
+                    "outdated sheets could not be listed"
+                );
+                return;
+            }
+        };
+        for (model_id, revision) in outdated {
+            let job = RenderJob { model_id, revision };
+            let sheets = {
+                let Ok(_permit) = self.execution.clone().acquire_owned().await else {
+                    return;
+                };
+                redraw_sheets(repository, &self.config, &job).await
+            };
+            let result = match sheets {
+                Ok(sheets) => repository
+                    .store_redrawn_sheets(&job.model_id, &job.revision, sheets)
+                    .await
+                    .map_err(RepositoryError::kind),
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => tracing::info!("sheets redrawn in the current style"),
+                Err(error) => tracing::warn!(error, "sheets keep their earlier style"),
+            }
+        }
     }
 
     #[cfg(test)]
@@ -668,9 +704,46 @@ async fn render(
 ) -> Result<RenderedOutput, &'static str> {
     failures.clear(&job.model_id);
     let directory = tempfile::tempdir().map_err(|_| "temporary storage unavailable")?;
+    let output_root = run_renderer(repository, config, job, failures, directory.path()).await?;
+    read_rendered_bundle(&output_root, config.max_output_bytes, visual).await
+}
+
+async fn redraw_sheets(
+    repository: &Repository,
+    config: &RenderConfig,
+    job: &RenderJob,
+) -> Result<Vec<RedrawnSheet>, &'static str> {
+    let directory = tempfile::tempdir().map_err(|_| "temporary storage unavailable")?;
+    // The model itself is fine, so its last failure stays untouched.
+    let failures = Failures::default();
+    let output_root = run_renderer(repository, config, job, &failures, directory.path()).await?;
+    let (_, parsed) = read_manifest(&output_root, config.max_output_bytes).await?;
+    let mut sheets = Vec::new();
+    for summary in &parsed.outputs {
+        let root = output_root.join("outputs").join(&summary.output_id);
+        let (drawing, instructions) = read_pages(&root, summary, config.max_output_bytes).await?;
+        for (page, (svg, png)) in summary.pages().zip(drawing.into_iter().chain(instructions)) {
+            sheets.push(RedrawnSheet {
+                output_id: summary.output_id.clone(),
+                page,
+                svg,
+                png,
+            });
+        }
+    }
+    Ok(sheets)
+}
+
+async fn run_renderer(
+    repository: &Repository,
+    config: &RenderConfig,
+    job: &RenderJob,
+    failures: &Failures,
+    directory: &Path,
+) -> Result<PathBuf, &'static str> {
     let (project_root, entrypoint, dependency_root) =
-        materialize_render_inputs(repository, directory.path(), job).await?;
-    let output_root = directory.path().join("output");
+        materialize_render_inputs(repository, directory, job).await?;
+    let output_root = directory.join("output");
     let mut command = tokio::process::Command::new(&config.command[0]);
     command
         .args(&config.command[1..])
@@ -678,7 +751,7 @@ async fn render(
         .arg(&entrypoint)
         .arg(&dependency_root)
         .arg(&output_root)
-        .env(inspect::DIAGNOSTIC_ENV, directory.path().join("diagnostic"))
+        .env(inspect::DIAGNOSTIC_ENV, directory.join("diagnostic"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -697,18 +770,17 @@ async fn render(
         failures.record(
             &job.model_id,
             &job.revision,
-            inspect::read_diagnostic(&directory.path().join("diagnostic")).await,
+            inspect::read_diagnostic(&directory.join("diagnostic")).await,
         );
         return Err("renderer rejected source");
     }
-    read_rendered_bundle(&output_root, config.max_output_bytes, visual).await
+    Ok(output_root)
 }
 
-async fn read_rendered_bundle(
+async fn read_manifest(
     output_root: &Path,
     max_bytes: usize,
-    visual: &VisualCoordinator,
-) -> Result<RenderedOutput, &'static str> {
+) -> Result<(Bytes, OutputManifest), &'static str> {
     let manifest = read_bounded(
         &output_root.join("outputs.json"),
         max_bytes,
@@ -731,6 +803,15 @@ async fn read_rendered_bundle(
     validate_output_summaries(&parsed.outputs)
         .map_err(|_| "rendered output manifest is invalid")?;
     validate_bundle_size(output_root, &parsed).await?;
+    Ok((manifest, parsed))
+}
+
+async fn read_rendered_bundle(
+    output_root: &Path,
+    max_bytes: usize,
+    visual: &VisualCoordinator,
+) -> Result<RenderedOutput, &'static str> {
+    let (manifest, parsed) = read_manifest(output_root, max_bytes).await?;
     let mut outputs = Vec::with_capacity(parsed.outputs.len());
     for summary in parsed.outputs {
         let root = output_root.join("outputs").join(&summary.output_id);
@@ -2906,6 +2987,97 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("reconciliation backlog did not drain");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn startup_redraws_old_sheets_and_a_failure_keeps_them() {
+        const SHEET: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='1200' height='1600'><rect width='9' height='9' fill='#112233'/></svg>";
+        let directory = tempfile::tempdir().expect("temp directory");
+        let bundle = directory.path().join("bundle");
+        let root = bundle.join("outputs/primary");
+        std::fs::create_dir_all(root.join("projections")).unwrap();
+        let mut manifest: OutputManifest =
+            serde_json::from_slice(&rendered_output(b"").manifest).unwrap();
+        manifest.outputs[0].instructions = true;
+        std::fs::write(
+            bundle.join("outputs.json"),
+            manifest.canonical_bytes().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("model.glb"), glb_fixture(None)).unwrap();
+        std::fs::write(
+            root.join("facts.json"),
+            serde_json::to_vec(&manifest.outputs[0].facts).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("preview.svg"), "<svg/>").unwrap();
+        for projection in TechnicalProjection::ALL {
+            std::fs::write(
+                root.join(format!("projections/{}.svg", projection.as_str())),
+                "<svg width='640' height='480'/>",
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("instructions.svg"), SHEET).unwrap();
+
+        let store = Arc::new(InMemoryObjectStore::default());
+        let repository = Repository::new(store.clone());
+        let model = repository
+            .create_model("part", "Part", b"source")
+            .await
+            .unwrap();
+        let revision = &model.desired_source_revision;
+        let output = read_rendered_bundle(&bundle, 4096, &visual())
+            .await
+            .unwrap();
+        repository
+            .complete_render("part", revision, output)
+            .await
+            .unwrap();
+        let marker = format!(
+            "models/part/revisions/{revision}/sheets/{}/complete.json",
+            crate::model::SHEET_STYLE
+        );
+        let stored = store.get(&marker).await.unwrap();
+        store.delete(&marker, &stored.etag).await.unwrap();
+        let changed = SHEET.replace("#112233", "#445566");
+        std::fs::write(root.join("instructions.svg"), &changed).unwrap();
+
+        for (script, expected) in [
+            ("exit 1".to_owned(), SHEET),
+            (
+                format!("cp -r '{}' \"$3\"", bundle.display()),
+                changed.as_str(),
+            ),
+        ] {
+            let config = RenderConfig {
+                command: vec!["/bin/sh".to_owned(), "-c".to_owned(), script],
+                queue_capacity: 1,
+                concurrency: 1,
+                timeout: Duration::from_secs(2),
+                max_output_bytes: 4096,
+            };
+            let queue = RenderQueue::start(repository.clone(), config).unwrap();
+            queue.redraw_outdated_sheets(&repository).await;
+            assert_eq!(
+                repository
+                    .instructions_output("part", revision, "primary", 1, false)
+                    .await
+                    .unwrap(),
+                expected.as_bytes()
+            );
+            assert_eq!(
+                repository
+                    .get_model("part")
+                    .await
+                    .unwrap()
+                    .record
+                    .render_state,
+                crate::model::StoredRenderState::Ready
+            );
+        }
     }
 
     #[cfg(unix)]

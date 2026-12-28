@@ -81,6 +81,8 @@ Project file reads and edits use MCP and the canonical project layout. The headl
 10. After every immutable write succeeds, atomically advance the current successful revision and its output summaries. Replace the primary facts alias, clear the safe error, and set `READY`.
 11. On any failure, preserve the prior current successful revision and its complete bundle. Set the desired revision state to `FAILED` and record only a safe bounded error.
 
+Drawing and instruction reads use the newest complete sheet style for a revision and fall back to the original files. [`runtime-recovery.md`](../operations/runtime-recovery.md#startup-reconciliation) defines the redraw.
+
 Canonical shaded objects are never overwritten. Migration `0002-model-dependency-cutover` deletes all prior model objects before repository validation. Every post-cutover successful revision writes the current multipart and `three-v2` layouts.
 
 The one server replica uses an in-process bounded rendering queue. On restart, models left `PENDING` are queued without rewriting `model.json`; interrupted `RENDERING` models are reset to `PENDING` before being queued. Reconciliation is serialized with repository mutations. Queue limits, renderer timeout, output limits, and subprocess behavior are explicit runtime configuration.

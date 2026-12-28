@@ -129,17 +129,29 @@ def _volume(shape: cq.Shape) -> float:
 
 
 def _boxes_apart(first: cq.Shape, second: cq.Shape) -> bool:
-    a, b = bounds(first), bounds(second)
+    return _apart(bounds(first), bounds(second))
+
+
+def _apart(a: dict[str, list[float]], b: dict[str, list[float]]) -> bool:
     return any(a["min"][i] >= b["max"][i] or b["min"][i] >= a["max"][i] for i in range(3))
 
 
 def _common(first: cq.Shape, second: cq.Shape) -> cq.Shape | None:
-    # With flush faces the kernel can return a bare shell for one argument order.
-    for a, b in ((first, second), (second, first)):
-        common = a.intersect(b)
-        if common and _volume(common) > 0:
-            return common
-    return None
+    # The kernel drops solids when one argument holds solids that overlap, so take them in pairs.
+    found = []
+    others = [(solid, bounds(solid)) for solid in second.Solids()]
+    for one in first.Solids():
+        box = bounds(one)
+        for other, other_box in others:
+            if _apart(box, other_box):
+                continue
+            # With flush faces the kernel can return a bare shell for one argument order.
+            for a, b in ((one, other), (other, one)):
+                common = a.intersect(b)
+                if common and _volume(common) > 0:
+                    found += common.Solids()
+                    break
+    return cq.Compound.makeCompound(found) if found else None
 
 
 def _overlap(first: cq.Shape, second: cq.Shape) -> tuple[float, dict | None]:

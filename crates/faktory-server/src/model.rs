@@ -756,6 +756,7 @@ impl Repository {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn complete_render(
         &self,
         model_id: &str,
@@ -778,17 +779,26 @@ impl Repository {
             output.manifest.clone(),
         )
         .await?;
+        let mut sheets = Vec::new();
+        let mut restyled = false;
         for rendered in &output.outputs {
             let output_id = &rendered.summary.output_id;
             let files = rendered.drawing.iter().chain(&rendered.instructions);
             for (page, (svg, png)) in rendered.summary.pages().zip(files) {
                 for (is_png, bytes) in [(false, svg), (true, png)] {
-                    self.put_immutable(
-                        &page.key(model_id, revision, output_id, is_png),
-                        bytes.clone(),
-                    )
-                    .await?;
+                    let key = page.key(model_id, revision, output_id, is_png);
+                    match self.put_immutable(&key, bytes.clone()).await {
+                        // A design that returns to an earlier revision meets sheets in an older style.
+                        Err(RepositoryError::Conflict) => restyled = true,
+                        stored => stored?,
+                    }
                 }
+                sheets.push(RedrawnSheet {
+                    output_id: output_id.clone(),
+                    page,
+                    svg: svg.clone(),
+                    png: png.clone(),
+                });
             }
             self.put_immutable(
                 &output_geometry_key(model_id, revision, output_id),
@@ -815,6 +825,18 @@ impl Repository {
                     )
                     .await?;
                 }
+            }
+        }
+        if !sheets.is_empty()
+            && self
+                .sheet_marker(model_id, revision, SHEET_STYLE)
+                .await?
+                .is_none()
+        {
+            if restyled {
+                self.put_redrawn_sheets(model_id, revision, sheets).await?;
+            } else {
+                self.mark_sheets(model_id, revision, false).await?;
             }
         }
         let loaded = self.get_model(model_id).await?;
@@ -975,8 +997,8 @@ impl Repository {
             .map_err(|_| RepositoryError::Unavailable)?;
         let mut pages = Vec::new();
         for n in 1..=count {
-            let key = Page::Instructions(n).key(id, &revision, output_id, false);
-            let svg = self.store.get(&key).await?.bytes;
+            let page = (Page::Instructions(n), false);
+            let svg = self.sheet(id, &revision, output_id, page).await?;
             if svg.len() > crate::render::MAX_INSTRUCTIONS_SVG_BYTES {
                 return Err(RepositoryError::Corrupt);
             }
@@ -1001,8 +1023,149 @@ impl Repository {
         if !page.declared(&resolve_output(&model, output_id)?) {
             return Err(RepositoryError::NotFound);
         }
+        self.sheet(model_id, revision, output_id, (page, png)).await
+    }
+
+    /// Reads a sheet in the newest style that is complete for this revision.
+    async fn sheet(
+        &self,
+        model_id: &str,
+        revision: &str,
+        output_id: &str,
+        (page, png): (Page, bool),
+    ) -> Result<Bytes, RepositoryError> {
+        for style in (FIRST_REDRAWN_STYLE..=SHEET_STYLE).rev() {
+            let key = match self.sheet_marker(model_id, revision, style).await? {
+                None => continue,
+                Some(SheetMarker { redrawn: false }) => break,
+                Some(SheetMarker { redrawn: true }) => {
+                    page.redrawn_key(model_id, revision, style, (output_id, png))
+                }
+            };
+            return Ok(self.store.get(&key).await?.bytes);
+        }
         let key = page.key(model_id, revision, output_id, png);
         Ok(self.store.get(&key).await?.bytes)
+    }
+
+    async fn sheet_marker(
+        &self,
+        model_id: &str,
+        revision: &str,
+        style: u32,
+    ) -> Result<Option<SheetMarker>, RepositoryError> {
+        match self
+            .store
+            .get(&sheet_marker_key(model_id, revision, style))
+            .await
+        {
+            Ok(stored) => serde_json::from_slice(&stored.bytes)
+                .map(Some)
+                .map_err(|_| RepositoryError::Corrupt),
+            Err(StorageError::NotFound) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn mark_sheets(
+        &self,
+        model_id: &str,
+        revision: &str,
+        redrawn: bool,
+    ) -> Result<(), RepositoryError> {
+        let marker =
+            serde_json::to_vec(&SheetMarker { redrawn }).map_err(|_| RepositoryError::Corrupt)?;
+        self.put_immutable(
+            &sheet_marker_key(model_id, revision, SHEET_STYLE),
+            marker.into(),
+        )
+        .await
+    }
+
+    /// Lists current and released revisions whose sheets predate the current style.
+    pub(crate) async fn outdated_sheets(&self) -> Result<Vec<(String, String)>, RepositoryError> {
+        let mut outdated = Vec::new();
+        for key in self.model_keys().await? {
+            // Startup reconciliation already reports a model that cannot be read.
+            let Ok(LoadedModel { record: model, .. }) = self.load_model_key(&key).await else {
+                continue;
+            };
+            let mut revisions = std::collections::BTreeSet::new();
+            if !model.current_successful_source_revision.is_empty() {
+                revisions.insert(model.current_successful_source_revision.clone());
+            }
+            match self.list_model_releases(&model.id).await {
+                Ok(releases) => {
+                    revisions.extend(releases.into_iter().map(|item| item.project_revision));
+                }
+                Err(error) => tracing::warn!(
+                    repository.error.kind = error.kind(),
+                    "released sheets skipped by redraw"
+                ),
+            }
+            for revision in revisions {
+                let has_sheets = self
+                    .load_output_manifest(&model.id, &revision)
+                    .await
+                    .is_ok_and(|manifest| {
+                        manifest
+                            .outputs
+                            .iter()
+                            .any(|output| output.pages().next().is_some())
+                    });
+                if has_sheets
+                    && self
+                        .sheet_marker(&model.id, &revision, SHEET_STYLE)
+                        .await?
+                        .is_none()
+                {
+                    outdated.push((model.id.clone(), revision));
+                }
+            }
+        }
+        Ok(outdated)
+    }
+
+    /// Stores one redrawn set beside the original sheets. The marker makes the set visible.
+    pub(crate) async fn store_redrawn_sheets(
+        &self,
+        model_id: &str,
+        revision: &str,
+        sheets: Vec<RedrawnSheet>,
+    ) -> Result<(), RepositoryError> {
+        let manifest = self.load_output_manifest(model_id, revision).await?;
+        let expected = manifest
+            .outputs
+            .iter()
+            .flat_map(|output| output.pages().map(|page| (output.output_id.as_str(), page)));
+        if !expected.eq(sheets
+            .iter()
+            .map(|sheet| (sheet.output_id.as_str(), sheet.page)))
+        {
+            return Err(RepositoryError::Conflict);
+        }
+        self.put_redrawn_sheets(model_id, revision, sheets).await
+    }
+
+    async fn put_redrawn_sheets(
+        &self,
+        model_id: &str,
+        revision: &str,
+        sheets: Vec<RedrawnSheet>,
+    ) -> Result<(), RepositoryError> {
+        for sheet in sheets {
+            for (png, bytes) in [(false, sheet.svg), (true, sheet.png)] {
+                let key = sheet.page.redrawn_key(
+                    model_id,
+                    revision,
+                    SHEET_STYLE,
+                    (&sheet.output_id, png),
+                );
+                // Only the marker is final: an interrupted redraw may have left other bytes here.
+                self.store.put(&key, bytes, PutCondition::Any).await?;
+            }
+        }
+        self.mark_sheets(model_id, revision, true).await
     }
 
     pub(crate) async fn release_drawing_output(
@@ -1048,8 +1211,8 @@ impl Repository {
         {
             return Err(RepositoryError::NotFound);
         }
-        let key = page.key(model_id, &revision, output_id, png);
-        Ok(self.store.get(&key).await?.bytes)
+        self.sheet(model_id, &revision, output_id, (page, png))
+            .await
     }
 
     pub async fn cached_stl(
@@ -1813,7 +1976,31 @@ pub fn output_geometry_key(model_id: &str, revision: &str, output_id: &str) -> S
     format!("models/{model_id}/revisions/{revision}/outputs/{output_id}/model.glb")
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// Raise this when `renderer/sheet.py`, `drawing.py` or `page.py` changes how sheets look.
+/// Finished models then get new sheets at the next start.
+pub(crate) const SHEET_STYLE: u32 = 2;
+const FIRST_REDRAWN_STYLE: u32 = 2;
+
+/// Says that a revision has a complete set of sheets in one style.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SheetMarker {
+    /// False when the revision's own render already used the style.
+    redrawn: bool,
+}
+
+pub(crate) struct RedrawnSheet {
+    pub output_id: String,
+    pub page: Page,
+    pub svg: Bytes,
+    pub png: Bytes,
+}
+
+fn sheet_marker_key(model_id: &str, revision: &str, style: u32) -> String {
+    format!("models/{model_id}/revisions/{revision}/sheets/{style}/complete.json")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Page {
     Drawing,
     Instructions(u8),
@@ -1836,6 +2023,17 @@ impl Page {
     fn key(self, model_id: &str, revision: &str, output_id: &str, png: bool) -> String {
         let file = self.filename(png);
         format!("models/{model_id}/revisions/{revision}/outputs/{output_id}/{file}")
+    }
+
+    fn redrawn_key(
+        self,
+        model_id: &str,
+        revision: &str,
+        style: u32,
+        (output_id, png): (&str, bool),
+    ) -> String {
+        let file = self.filename(png);
+        format!("models/{model_id}/revisions/{revision}/sheets/{style}/{output_id}/{file}")
     }
 }
 #[must_use]
@@ -2997,6 +3195,131 @@ mod tests {
                 .await,
             Err(RepositoryError::NotFound)
         );
+    }
+
+    #[tokio::test]
+    async fn redrawn_sheets_replace_old_ones_only_when_complete() {
+        let repository = repository();
+        let revision = &render_publishable_drawing(&repository).await;
+        assert_eq!(repository.outdated_sheets().await, Ok(vec![]));
+        let marker = sheet_marker_key("part", revision, SHEET_STYLE);
+        let stored = repository.store.get(&marker).await.unwrap();
+        repository
+            .store
+            .delete(&marker, &stored.etag)
+            .await
+            .unwrap();
+        let version = semver::Version::new(1, 0, 0);
+        repository
+            .publish_model_release("part", version.clone(), revision)
+            .await
+            .unwrap();
+        assert_eq!(
+            repository.outdated_sheets().await,
+            Ok(vec![("part".to_owned(), revision.clone())])
+        );
+
+        let sheet = |output_id: &str, page| RedrawnSheet {
+            output_id: output_id.to_owned(),
+            page,
+            svg: Bytes::from_static(b"new-svg"),
+            png: Bytes::from_static(b"new-png"),
+        };
+        let mut sheets = vec![
+            sheet("fastener", Page::Drawing),
+            sheet("assembly", Page::Instructions(1)),
+        ];
+        assert_eq!(
+            repository
+                .store_redrawn_sheets("part", revision, sheets)
+                .await,
+            Err(RepositoryError::Conflict)
+        );
+        let read = || repository.instructions_output("part", revision, "assembly", 1, false);
+        assert_eq!(read().await, Ok(Bytes::from_static(b"sheet-svg")));
+
+        sheets = vec![
+            sheet("fastener", Page::Drawing),
+            sheet("assembly", Page::Instructions(1)),
+            sheet("assembly", Page::Instructions(2)),
+        ];
+        repository
+            .store_redrawn_sheets("part", revision, sheets)
+            .await
+            .unwrap();
+        assert_eq!(read().await, Ok(Bytes::from_static(b"new-svg")));
+        assert_eq!(
+            repository
+                .release_drawing_output("part", &version, "fastener", true)
+                .await,
+            Ok(Bytes::from_static(b"new-png"))
+        );
+        assert_eq!(repository.outdated_sheets().await, Ok(vec![]));
+        repository.validate_catalog().await.expect("originals stay");
+    }
+
+    #[tokio::test]
+    async fn returning_to_an_earlier_design_restyles_its_sheets() {
+        let store = Arc::new(InMemoryObjectStore::default());
+        let repository = Repository::new(store.clone());
+        let model = repository
+            .create_model("part", "Part", b"first")
+            .await
+            .unwrap();
+        let first = &model.desired_source_revision;
+        let mut output = rendered(b"glb");
+        output.outputs[0].summary.instructions = true;
+        output.manifest = OutputManifest {
+            format: OutputManifest::FORMAT.to_owned(),
+            outputs: vec![output.outputs[0].summary.clone()],
+        }
+        .canonical_bytes()
+        .unwrap();
+        for style in ["old", "new"] {
+            if style == "new" {
+                let marker = sheet_marker_key("part", first, SHEET_STYLE);
+                let stored = store.get(&marker).await.unwrap();
+                store.delete(&marker, &stored.etag).await.unwrap();
+                let edit = |old: &str, new: &str| {
+                    [SourcePatch {
+                        old: old.to_owned(),
+                        new: new.to_owned(),
+                    }]
+                };
+                let second = repository
+                    .edit_model("part", first, None, Some(&edit("first", "second")))
+                    .await
+                    .unwrap()
+                    .record
+                    .desired_source_revision;
+                repository
+                    .fail_render("part", &second, "failed")
+                    .await
+                    .unwrap();
+                repository
+                    .edit_model("part", &second, None, Some(&edit("second", "first")))
+                    .await
+                    .unwrap();
+            }
+            let sheet = Bytes::from(style);
+            output.outputs[0].instructions = vec![(sheet.clone(), sheet.clone())];
+            repository
+                .complete_render("part", first, output.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                repository
+                    .instructions_output(
+                        "part",
+                        first,
+                        &output.outputs[0].summary.output_id,
+                        1,
+                        false
+                    )
+                    .await,
+                Ok(sheet)
+            );
+        }
     }
 
     #[tokio::test]

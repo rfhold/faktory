@@ -8,6 +8,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import cadquery as cq
+
+from renderer import inspection
+
 MODEL = '''import cadquery as cq
 from faktory_design.v1 import Design, Drawing, Output, Overall, Sheet
 print("wall", 2)
@@ -107,6 +111,12 @@ class InspectionTests(unittest.TestCase):
         self.assertAlmostEqual(looks[0]["bounds"]["max"][0], 100, places=3)
         self.assertAlmostEqual(looks[4]["bounds"]["min"][2], 9.5, places=3)
         self.assertIn("misses the geometry", looks[5]["error"])
+
+    def test_a_cut_keeps_a_part_that_sits_inside_another(self) -> None:
+        post, screw = cq.Workplane().box(20, 20, 20).val(), cq.Workplane().box(10, 10, 10).val()
+        knife = cq.Workplane().box(100, 100, 100).translate((0, 50, 0)).val()
+        half = inspection._common(cq.Compound.makeCompound([post, screw]), knife)
+        self.assertEqual(sorted(round(solid.Volume()) for solid in half.Solids()), [500, 4000])
 
     def test_failure_names_the_project_line(self) -> None:
         helper = "import cadquery as cq\n\ndef rounded(r):\n    return cq.Workplane().box(1, 1, 1).edges().fillet(r)\n"
