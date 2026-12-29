@@ -8,8 +8,8 @@
 | [apps/visual-renderer/](apps/visual-renderer/) | Isolated Chromium worker for shaded views and projections. |
 | [compose.yaml](compose.yaml) | Deterministic local Faktory, Garage, and PostgreSQL integration topology. |
 | [Dockerfile](Dockerfile) | Server image with CadQuery and a separate visual-renderer image. |
-| [infra/pulumi/](infra/pulumi/) | Preview Kubernetes, PostgreSQL, Authentik, and networking declarations. |
-| [.tekton/](.tekton/) | Preview and release image publication and Pulumi delivery pipelines. |
+| [infra/pulumi/](infra/pulumi/) | Preview and production declarations for rollback verification. |
+| [.tekton/](.tekton/) | Image publication only. Homelab owns deployment after cutover. |
 | [Cargo.toml](Cargo.toml) | Rust 1.96, edition 2024 workspace policy and shared dependencies. |
 | [pyproject.toml](pyproject.toml) | Python and CadQuery renderer environment contract. |
 | [renderer/environment.yml](renderer/environment.yml) | Production-image conda input; committed explicit locks are under `renderer/conda/`. |

@@ -15,7 +15,7 @@ Preserve v2 bundles, immutable model releases, exact transitive closure, and com
 - Chromium for visual renderer browser tests. The production worker image installs its pinned Playwright Chromium build.
 - Python `>=3.12,<3.13` managed by uv for native renderer development and tests.
 - conda-lock `3.0.4` and micromamba `2.3.3` for the production image's Linux AMD64 and ARM64 renderer environments.
-- Bun `1.3.5` for Pulumi declaration tests and deployment.
+- Bun `1.3.5` for Pulumi declaration tests.
 - Docker Engine with Docker Compose v2 or later for the integration environment.
 
 ## Validate
@@ -24,7 +24,7 @@ Run the [local checks](docs/quality/testing.md#local-checks) before you push. Th
 
 ## Releases
 
-The release version comes from `[workspace.package].version` in `Cargo.toml`. A release requires an annotated, signed `vX.Y.Z` tag and successful preview publication for the exact `origin/main` commit. The release pipeline promotes the server and visual-renderer indexes without a rebuild. Both deploy by immutable digest. Follow [Deployment and Releases](docs/operations/deployment-releases.md) for signer, promotion, retry, and rollback rules.
+The release version comes from `[workspace.package].version` in `Cargo.toml`. A release requires an annotated, signed `vX.Y.Z` tag and successful preview publication for the exact `origin/main` commit. The release pipeline promotes the server and visual-renderer indexes without a rebuild. Both pipelines report immutable digests for Homelab deployment after cutover. Follow [Deployment and Releases](docs/operations/deployment-releases.md) for signer, promotion, retry, and rollback rules.
 
 ## Renderer Environments
 

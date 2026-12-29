@@ -72,7 +72,7 @@ class VisualRendererPipelineTest(unittest.TestCase):
             {"arch": "amd64", "image": "$(tasks.build-visual-renderer-amd64.results.image)"}])
         self.assertEqual(manifest["runAfter"], ["build-visual-renderer-amd64"])
 
-    def test_functional_verification_is_not_in_deployment_graph(self):
+    def test_functional_verification_is_not_in_publication_graph(self):
         for environment in ("preview", "release"):
             document = pipeline(environment)
             graph = tasks(environment)
@@ -121,7 +121,7 @@ class ReleasePromotionTest(unittest.TestCase):
             self.assertNotIn(removed, text)
         self.assertNotIn(":latest", text.replace("cr.holdenitdown.net/rfhold/general-ci:latest", ""))
         self.assertEqual(set(tasks("release")), {"fetch-repository", "validate-release", "scan-private-material",
-                                                "promote-release", "deploy-production"})
+                                                "promote-release"})
 
     def test_promotion_is_one_shared_preflight_for_all_destinations(self):
         graph = tasks("release")
@@ -144,25 +144,18 @@ class ReleasePromotionTest(unittest.TestCase):
             scan = tasks(environment)["scan-private-material"]["taskSpec"]["steps"][0]
             self.assertEqual(scan["image"], "docker.io/zricethezav/gitleaks:v8.28.0@sha256:cdbb7c955abce02001a9f6c9f602fb195b7fadc1e812065883f695d1eeaba854")
 
-    def test_pulumi_consumes_only_complete_image_maps(self):
-        for environment, name, stack in (("preview", "deploy-preview", "preview"), ("release", "deploy-production", "prod")):
-            deploy = tasks(environment)[name]
-            self.assertEqual(deploy["taskRef"]["name"], "service-pulumi-up-v1")
-            values = params(deploy)
-            self.assertEqual(values["source-subdir"], "infra/pulumi")
-            self.assertEqual(values["stack"], stack)
-            self.assertEqual(values["authentik-enabled"], "true")
-            self.assertEqual(values["grafana-enabled"], "false")
-            self.assertEqual(values["openbao-enabled"], "false")
-            self.assertEqual(deploy["workspaces"], [{"name": "source", "workspace": "source"}])
-        graph = tasks("preview")
-        self.assertEqual(graph["deploy-preview"]["runAfter"], ["manifest-server", "manifest-visual-renderer"])
-        images = json.loads(params(graph["deploy-preview"])["image-config"])
-        self.assertEqual(images, {"image": "$(tasks.manifest-server.results.image)",
-                                  "visualRendererImage": "$(tasks.manifest-visual-renderer.results.image)"})
-        deploy = tasks("release")["deploy-production"]
-        self.assertEqual(deploy["runAfter"], ["promote-release"])
-        self.assertEqual(params(deploy)["image-config"], "$(tasks.promote-release.results.images)")
+    def test_pipelines_publish_complete_image_maps_without_deployment(self):
+        preview = json.dumps({"image": "$(tasks.manifest-server.results.image)",
+                              "visualRendererImage": "$(tasks.manifest-visual-renderer.results.image)"},
+                             separators=(",", ":"))
+        self.assertIn(f"value: '{preview}'", (ROOT / 'faktory-preview.yaml').read_text())
+        for environment, expected in (("preview", "$(tasks.report-images.results.images)"), ("release", "$(tasks.promote-release.results.images)")):
+            text = (ROOT / f"faktory-{environment}.yaml").read_text()
+            self.assertNotIn("service-pulumi-up-v1", text)
+            self.assertFalse(any(name.startswith("deploy-") for name in tasks(environment)))
+            results = text.split("  pipelineSpec:\n", 1)[1].split("    params:\n", 1)[0]
+            self.assertEqual(results, "    results:\n      - name: published-images\n"
+                                      f"        type: string\n        value: '{expected}'\n")
 
     def test_all_three_builds_are_independently_eligible(self):
         builds = [task for task in tasks("preview").values()
