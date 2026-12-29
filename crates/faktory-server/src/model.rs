@@ -13,12 +13,14 @@ use std::{
 };
 
 use bytes::Bytes;
+use futures_util::{StreamExt as _, stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::storage::{ObjectStore, PutCondition, StorageError};
 
 pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+const MAX_PARALLEL_LOADS: usize = 16;
 const MAX_NAME_BYTES: usize = 200;
 const MAX_ERROR_BYTES: usize = 300;
 
@@ -468,9 +470,12 @@ impl Repository {
     }
 
     pub async fn list_models(&self) -> Result<Vec<ModelRecord>, RepositoryError> {
+        let mut loads = stream::iter(self.model_keys().await?)
+            .map(|key| async move { self.load_model_key(&key).await })
+            .buffer_unordered(MAX_PARALLEL_LOADS);
         let mut models = Vec::new();
-        for key in self.model_keys().await? {
-            match self.load_model_key(&key).await {
+        while let Some(loaded) = loads.next().await {
+            match loaded {
                 Ok(model) => models.push(model.record),
                 Err(RepositoryError::NotFound) => {}
                 Err(error) => return Err(error),
