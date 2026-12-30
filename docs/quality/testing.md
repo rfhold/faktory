@@ -16,12 +16,11 @@ pnpm run visual-renderer:test
 uv sync --frozen
 uv run python -m unittest discover
 python3 -m unittest discover .tekton -p '*_test.py'
-(cd infra/pulumi && bun install --frozen-lockfile && bun run build && bun run test)
 docker compose config --quiet
 git diff --check
 ```
 
-Relative documentation links must resolve locally. The Pulumi tests inspect declarations with mocks and do not contact Kubernetes, Authentik, Ceph, or PostgreSQL.
+Relative documentation links must resolve locally.
 
 ## Focused Telemetry Checks
 
@@ -32,15 +31,11 @@ cargo +1.96.0 test --locked -p faktory-server observability
 cargo +1.96.0 test --locked -p faktory-server profiling
 cargo +1.96.0 test --locked -p faktory-server telemetry
 cargo +1.96.0 test --locked -p faktory-server dropped_request_is_finalized_as_cancelled
-cd infra/pulumi
-bun run build
-bun run test
-cd ../..
 ```
 
 Backend tests must cover endpoint pairing, fixed resource identity, target and level allowlists, credential-free profiler origins, stable low-cardinality profile tags, bounded shutdown, HTTP method and route classification, probe exclusion, status and outcome mapping, and cancellation counter balancing. Negative tests must show that raw paths, queries, IDs, headers, bodies, source, credentials, tokens, object data, renderer output, and arbitrary error text cannot enter server signals.
 
-Pulumi declaration tests must cover two ObjectBucketClaims, generated credentials, separate storage classes, Barman policy, retention, hostname, data protection, telemetry, external ports, immutable images, and secret-free stack files. They must also cover one AMD64 visual worker, probes, port 8081, server URL wiring, and no public route. Security checks must cover UID/GID 65532, read-only root, no privilege escalation, dropped capabilities, disabled service-account tokens, 256 MiB memory-backed `/tmp`, worker-only `Unconfined` seccomp, server `RuntimeDefault`, server-only ingress, and empty worker egress.
+Verify Pulumi declarations separately in Homelab's `programs/faktory`. Cover both ObjectBucketClaims, generated credentials, separate storage classes, Barman policy, retention, hostname, data protection, telemetry, external ports, immutable images, and secret-free stack files. Check one AMD64 visual worker, probes, port 8081, server URL wiring, and absence of a public route. Security checks must cover UID/GID 65532, read-only root, no privilege escalation, dropped capabilities, disabled service-account tokens, 256 MiB memory-backed `/tmp`, worker-only `Unconfined` seccomp, server `RuntimeDefault`, server-only ingress, and empty worker egress.
 
 Pipeline tests cover signed stable tags, trusted signers, `origin/main` ancestry, Cargo workspace version equality, and Gitleaks. Verify independent native AMD64 and ARM64 server builds and the separate AMD64-only visual-renderer build. Preview must publish indexes from verified immutable build results. Release must precheck and promote both full-SHA indexes without a rebuild. Both pipelines must return the complete immutable map in `published-images` without a deployment task. Inspect the [delivery contract](../operations/deployment-releases.md#delivery-declarations) for platform, runtime identity, and retry rules.
 

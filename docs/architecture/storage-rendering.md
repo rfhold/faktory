@@ -55,7 +55,7 @@ Model and view creation and all immutable writes retain the object store's atomi
 
 ## Declared Bucket Ownership
 
-[`infra/pulumi/index.ts`](../../infra/pulumi/index.ts) declares separate `faktory-artifacts` and `faktory-backups` `ObjectBucketClaim` resources in each stack namespace. The object-bucket provisioner, not Pulumi configuration or a human-supplied credential, generates each bucket name, ConfigMap, and Secret. The server consumes `BUCKET_NAME`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` from the artifact claim. CloudNativePG consumes the backup claim's bucket name and credential Secret directly. Artifact objects and database backup objects therefore have separate credentials and lifecycles.
+Homelab's `programs/faktory` declares separate `faktory-artifacts` and `faktory-backups` `ObjectBucketClaim` resources in each stack namespace. The object-bucket provisioner generates each bucket name, ConfigMap, and Secret. The server consumes `BUCKET_NAME`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` from the artifact claim. CloudNativePG consumes the backup claim's bucket name and credential Secret directly. Artifact objects and database backup objects therefore have separate credentials and lifecycles.
 
 The production stack sets `protectData=true`, which applies Pulumi protection to both claims and the PostgreSQL cluster. Preview sets it to false. Protection prevents an ordinary Pulumi delete or replacement of those protected resources; it is not a backup, does not cover every stack resource, and does not override the object-bucket storage class's reclaim policy. No declaration proves that either claim or its generated bucket exists.
 

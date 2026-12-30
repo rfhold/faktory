@@ -2,7 +2,7 @@
 
 ## Declared Environments
 
-[`infra/pulumi/index.ts`](../../infra/pulumi/index.ts) is one program parameterized by stack configuration. `Pulumi.preview.yaml` declares namespace `faktory-preview`, hostname `preview-faktory.holdenitdown.net`, 10 GiB database storage, 14-day backup retention, and unprotected data resources. `Pulumi.prod.yaml` declares namespace `faktory`, hostname `faktory.holdenitdown.net`, 20 GiB database storage, 30-day retention, and `protectData=true`.
+Homelab's `programs/faktory` defines both Pulumi stacks. `Pulumi.preview.yaml` declares namespace `faktory-preview`, hostname `preview-faktory.holdenitdown.net`, 10 GiB database storage, 14-day backup retention, and unprotected data resources. `Pulumi.prod.yaml` declares namespace `faktory`, hostname `faktory.holdenitdown.net`, 20 GiB database storage, 30-day retention, and `protectData=true`.
 
 Each stack declares one `Recreate` server replica, one `Recreate` AMD64 visual-renderer replica, PostgreSQL, Authentik integration, an HTTP route, network policies, and separate `faktory-artifacts` and `faktory-backups` ObjectBucketClaims. The route exposes only the server. The `s3Endpoint` setting applies only to server artifact storage. The separate `backupEndpoint` setting applies only to CloudNativePG Barman. Generated artifact claim configuration and credentials feed the server; generated backup claim configuration and credentials feed CloudNativePG Barman. Base backups and WAL use gzip compression. `faktory-postgres` `ScheduledBackup` requests an immediate backup on creation and then runs daily at 02:00 UTC using the six-field schedule `0 0 2 * * *`.
 
@@ -30,7 +30,7 @@ The signed release pipeline in [`.tekton/faktory-release.yaml`](../../.tekton/fa
 
 The publication pipelines do not run packaged functional tests. Run the full local quality sequence before you push. Security scans and shared image identity validation still gate delivery. Maintained CI tools use `general-ci:latest` with `imagePullPolicy: Always`; third-party tools retain exact pins.
 
-Both pipelines report full digest references under `image` and `visualRendererImage` in the compact JSON string `published-images`. Preview uses manifest results. Release forwards the promotion map unchanged. After cutover, Homelab verifies the current `main` push for `faktory/preview` and the highest stable tag for `faktory/prod`. Incoming runs only publish images. Homelab runs Pulumi separately. Keep deployment credentials out of these pipelines.
+Both pipelines report full digest references under `image` and `visualRendererImage` in the compact JSON string `published-images`. Preview uses manifest results. Release forwards the promotion map unchanged. Homelab verifies the current `main` push for `faktory/preview` and the highest stable tag for `faktory/prod`. Incoming runs only publish images. Homelab runs Pulumi separately. Keep deployment credentials out of these pipelines.
 
 These declarations do not prove pipeline success or stack deployment. The signed release path requires a committed remote `main`, configured Pipelines-as-Code, successful main publication for the exact release commit, and the `faktory-release-trusted-signers` Secret containing the trusted public signing key. Confirm native BuildKit, registry and Git access separately from Homelab deployment privileges.
 
@@ -55,7 +55,7 @@ A failed or cancelled PipelineRun can leave published aliases and active BuildKi
 Manual rollback requires target-specific production authorization and reviewed server and visual-renderer digests.
 The selected images must remain compatible with current database, object, RPC, and recipe contracts.
 After migration `0002-model-dependency-cutover`, older binaries fail closed on its permanent completion ledger.
-After cutover, pause the Homelab route and drain active runs before rollback. Revert both pins together through a reviewed Homelab change. Request a Homelab preview for `faktory/prod`. Obtain separate apply approval for the same revision and preview. Keep `infra/pulumi` for rollback verification. Never run two stack writers concurrently.
+Before rollback, pause the Homelab route. Drain active runs. Revert both pins together through a reviewed Homelab change. Request a Homelab preview for `faktory/prod`. Obtain separate apply approval for the same revision and preview. Never run two stack writers concurrently.
 
 Record the selected registry paths and digests for the incident or change.
 Do not substitute tags.
